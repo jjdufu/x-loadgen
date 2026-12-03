@@ -88,7 +88,14 @@ const router = createRouter({
   routes,
 });
 
+let skipNextLoginProbe = false;
+
 router.beforeEach(async (to) => {
+  if (to.name === "login" && skipNextLoginProbe) {
+    skipNextLoginProbe = false;
+    return true;
+  }
+  skipNextLoginProbe = false;
   try {
     const data = await getCachedMe();
     if (!data.auth_required && to.name === "login") {
@@ -108,6 +115,7 @@ router.beforeEach(async (to) => {
     if (to.meta.public || to.name === "login") {
       return true;
     }
+    skipNextLoginProbe = true;
     return { name: "login" };
   }
 });

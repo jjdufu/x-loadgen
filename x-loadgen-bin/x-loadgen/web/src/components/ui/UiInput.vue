@@ -8,13 +8,13 @@
     :placeholder="placeholder"
     :autocomplete="resolvedAutocomplete"
     :name="resolvedName"
-    :autocapitalize="isSecretField ? 'off' : undefined"
-    :autocorrect="isSecretField ? 'off' : undefined"
-    :spellcheck="isSecretField ? false : undefined"
-    :data-lpignore="isSecretField ? 'true' : undefined"
-    :data-1p-ignore="isSecretField ? 'true' : undefined"
-    :data-bwignore="isSecretField ? 'true' : undefined"
-    :data-form-type="isSecretField ? 'other' : undefined"
+    :autocapitalize="disableTextAssist ? 'off' : undefined"
+    :autocorrect="disableTextAssist ? 'off' : undefined"
+    :spellcheck="disableTextAssist ? false : undefined"
+    :data-lpignore="suppressPasswordManager ? 'true' : undefined"
+    :data-1p-ignore="suppressPasswordManager ? 'true' : undefined"
+    :data-bwignore="suppressPasswordManager ? 'true' : undefined"
+    :data-form-type="suppressPasswordManager ? 'other' : undefined"
     :class="
       cn(
         'flex w-full rounded-md border border-input bg-background text-foreground shadow-sm transition-colors file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-muted-foreground hover:border-border-hover focus-visible:border-ring focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/30 aria-[invalid=true]:border-rose-500 aria-[invalid=true]:focus-visible:ring-rose-500 disabled:cursor-not-allowed disabled:opacity-50',
@@ -92,12 +92,30 @@ const forwardedAttrs = computed(() => {
   return rest;
 });
 
-const isSecretField = computed(
-  () => props.secret || props.type === "password",
+const CREDENTIAL_AUTOCOMPLETE = new Set([
+  "username",
+  "current-password",
+  "new-password",
+]);
+
+const isCredentialAutofill = computed(() => {
+  if (props.secret) return false;
+  const ac =
+    props.autocomplete ??
+    (typeof attrs.autocomplete === "string" ? attrs.autocomplete : undefined);
+  return typeof ac === "string" && CREDENTIAL_AUTOCOMPLETE.has(ac);
+});
+
+const suppressPasswordManager = computed(
+  () => props.secret || (props.type === "password" && !isCredentialAutofill.value),
+);
+
+const disableTextAssist = computed(
+  () => suppressPasswordManager.value || isCredentialAutofill.value,
 );
 
 const resolvedAutocomplete = computed(() => {
-  if (isSecretField.value) return "off";
+  if (suppressPasswordManager.value) return "off";
   if (props.autocomplete !== undefined) return props.autocomplete;
   if (typeof attrs.autocomplete === "string") return attrs.autocomplete;
   return "off";
@@ -106,7 +124,7 @@ const resolvedAutocomplete = computed(() => {
 const resolvedName = computed(() => {
   if (props.name !== undefined && props.name !== "") return props.name;
   if (typeof attrs.name === "string" && attrs.name !== "") return attrs.name;
-  return isSecretField.value ? "xlg-secret-field" : undefined;
+  return suppressPasswordManager.value ? "xlg-secret-field" : undefined;
 });
 
 const displayValue = computed(() => {

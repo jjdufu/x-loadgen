@@ -249,15 +249,25 @@
           <h2 class="text-base font-semibold tracking-tight text-foreground">
             修改密码
           </h2>
-          <UiButton
-            v-if="authRequired"
-            variant="outline"
-            size="sm"
-            @click="handleGenerate"
-          >
-            <Dices class="h-3.5 w-3.5" />
-            <span>随机生成</span>
-          </UiButton>
+          <div v-if="authRequired" class="flex items-center gap-2">
+            <UiButton
+              v-if="newToken"
+              variant="outline"
+              size="sm"
+              @click="handleCopyNew"
+            >
+              <Copy class="h-3.5 w-3.5" />
+              <span>复制</span>
+            </UiButton>
+            <UiButton
+              variant="outline"
+              size="sm"
+              @click="handleGenerate"
+            >
+              <Dices class="h-3.5 w-3.5" />
+              <span>随机生成</span>
+            </UiButton>
+          </div>
         </div>
 
         <div
@@ -267,7 +277,17 @@
           当前为 <code class="rounded bg-muted px-1.5 py-0.5 font-mono text-xs text-foreground">--no-auth</code> 免密模式
         </div>
 
-        <form v-else class="space-y-4" autocomplete="off" @submit.prevent="changePwd">
+        <form v-else class="space-y-4" @submit.prevent="changePwd">
+          <input
+            type="text"
+            name="username"
+            autocomplete="username"
+            value="admin"
+            readonly
+            tabindex="-1"
+            aria-hidden="true"
+            class="sr-only"
+          />
           <div class="grid grid-cols-1 gap-4 md:grid-cols-3">
             <div class="space-y-1.5">
               <label
@@ -282,9 +302,8 @@
                   v-model="oldToken"
                   :type="showOld ? 'text' : 'password'"
                   mono
-                  secret
-                  name="xlg-current-token"
-                  autocomplete="off"
+                  name="current-password"
+                  autocomplete="current-password"
                   placeholder="••••••••"
                   :aria-invalid="errorField === 'old'"
                   class="pr-9"
@@ -318,9 +337,8 @@
                   v-model="newToken"
                   :type="showNew ? 'text' : 'password'"
                   mono
-                  secret
-                  name="xlg-new-token"
-                  autocomplete="off"
+                  name="new-password"
+                  autocomplete="new-password"
                   placeholder="••••••••"
                   :aria-invalid="errorField === 'new'"
                   class="pr-9"
@@ -354,9 +372,8 @@
                   v-model="confirmToken"
                   :type="showNew ? 'text' : 'password'"
                   mono
-                  secret
-                  name="xlg-confirm-token"
-                  autocomplete="off"
+                  name="confirm-password"
+                  autocomplete="new-password"
                   placeholder="••••••••"
                   :aria-invalid="errorField === 'confirm'"
                   class="pr-9"
@@ -398,9 +415,10 @@
 </template>
 
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, useId } from "vue";
+import { nextTick, onBeforeUnmount, onMounted, ref, useId } from "vue";
 import {
   Check,
+  Copy,
   Dices,
   Eye,
   EyeOff,
@@ -439,6 +457,7 @@ import {
 import { getCachedMe, setCachedMe } from "../modules/auth";
 import { toast } from "../modules/toast";
 import { refreshMeta, serverMeta } from "../stores/workspace";
+import { copyText } from "../utils/clipboard";
 
 const oldInputId = useId();
 const newInputId = useId();
@@ -544,10 +563,20 @@ function handleGenerate(): void {
   toast.info("已生成 32 位高强度随机口令，请妥善保存");
 }
 
+async function handleCopyNew(): Promise<void> {
+  if (!newToken.value) return;
+  if (await copyText(newToken.value)) {
+    toast.success("已复制");
+  } else {
+    toast.error("复制失败");
+  }
+}
+
 async function changePwd(): Promise<void> {
+  const trimmedOld = oldToken.value.trim();
   const err = validateNewAdminToken(
     newToken.value,
-    oldToken.value,
+    trimmedOld,
     confirmToken.value,
   );
   if (err) {
@@ -557,9 +586,14 @@ async function changePwd(): Promise<void> {
   }
   errorField.value = null;
   errorMessage.value = "";
+  if (showOld.value || showNew.value) {
+    showOld.value = false;
+    showNew.value = false;
+    await nextTick();
+  }
   saving.value = true;
   try {
-    await api.changePassword(oldToken.value, newToken.value);
+    await api.changePassword(trimmedOld, newToken.value);
     setCachedMe({
       auth_required: true,
       must_change_password: false,

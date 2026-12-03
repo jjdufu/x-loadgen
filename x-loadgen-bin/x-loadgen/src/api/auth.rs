@@ -62,7 +62,8 @@ pub async fn login(
             "login is not used when the server is started with --no-auth",
         ));
     }
-    if body.token.is_empty() {
+    let presented = body.token.trim().to_string();
+    if presented.is_empty() {
         return Err(ApiError::bad_request(
             "invalid_request",
             "token is required",
@@ -82,7 +83,6 @@ pub async fn login(
     };
 
     let cache = state.token_cache.clone();
-    let presented = body.token;
     let updated_at = auth_state.updated_at;
     let ok = tokio::task::spawn_blocking(move || cache.verify(&presented, &credential, updated_at))
         .await
@@ -169,7 +169,8 @@ pub async fn password(
         ));
     }
     authenticate(&state, &headers)?;
-    validate_new_token(&body.new_token, &body.old_token).map_err(map_change_error)?;
+    let old_token = body.old_token.trim().to_string();
+    validate_new_token(&body.new_token, &old_token).map_err(map_change_error)?;
 
     let credential = {
         let db = state.lock_db()?;
@@ -177,7 +178,6 @@ pub async fn password(
         current_credential(&state.paths, &auth_state)?
     };
 
-    let old_token = body.old_token;
     let new_token = body.new_token;
     let hash = tokio::task::spawn_blocking(move || -> Result<String, ChangePasswordError> {
         if !verify_credential(&old_token, &credential)? {

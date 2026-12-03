@@ -357,6 +357,20 @@ async fn password_change_rejects_weak_tokens_then_revokes_old_credentials_and_se
     assert_eq!(new_body["must_change_password"], false);
     assert!(new_body.get("token").is_none());
 
+    // Leading/trailing whitespace from copy-paste is tolerated on login and old_token,
+    // while whitespace in new_token remains rejected.
+    let (padded_login, _, _) = login_with(&client, &base, &format!("  {NEW_TOKEN}\n")).await;
+    assert_eq!(padded_login, reqwest::StatusCode::OK);
+    let (padded_new_status, _, _) = post_password(
+        &client,
+        &base,
+        &new_session,
+        &format!(" {NEW_TOKEN} "),
+        "  changed-password-pad-24  ",
+    )
+    .await;
+    assert_eq!(padded_new_status, reqwest::StatusCode::BAD_REQUEST);
+
     shutdown.send(()).ok();
 }
 

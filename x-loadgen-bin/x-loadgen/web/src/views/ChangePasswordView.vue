@@ -37,7 +37,17 @@
         </p>
       </div>
 
-      <form class="space-y-4" autocomplete="off" @submit.prevent="submit">
+      <form class="space-y-4" @submit.prevent="submit">
+        <input
+          type="text"
+          name="username"
+          autocomplete="username"
+          value="admin"
+          readonly
+          tabindex="-1"
+          aria-hidden="true"
+          class="sr-only"
+        />
         <div class="space-y-1.5">
           <div class="flex h-5 items-center justify-between gap-2">
             <label
@@ -53,9 +63,8 @@
               v-model="oldToken"
               :type="showOld ? 'text' : 'password'"
               mono
-              secret
-              name="xlg-current-token"
-              autocomplete="off"
+              name="current-password"
+              autocomplete="current-password"
               placeholder="输入初始口令"
               :aria-invalid="errorField === 'old'"
               class="flex-1"
@@ -84,14 +93,25 @@
             >
               新口令
             </label>
-            <button
-              type="button"
-              class="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md px-2 text-xs font-medium text-muted-foreground transition-colors duration-100 hover:bg-hover-bg hover:text-foreground active:scale-[0.98] active:bg-active-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60"
-              @click="handleGenerate"
-            >
-              <Dices class="h-3.5 w-3.5" />
-              <span>随机生成</span>
-            </button>
+            <div class="flex items-center gap-1">
+              <button
+                v-if="newToken"
+                type="button"
+                class="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md px-2 text-xs font-medium text-muted-foreground transition-colors duration-100 hover:bg-hover-bg hover:text-foreground active:scale-[0.98] active:bg-active-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60"
+                @click="handleCopyNew"
+              >
+                <Copy class="h-3.5 w-3.5" />
+                <span>复制</span>
+              </button>
+              <button
+                type="button"
+                class="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md px-2 text-xs font-medium text-muted-foreground transition-colors duration-100 hover:bg-hover-bg hover:text-foreground active:scale-[0.98] active:bg-active-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60"
+                @click="handleGenerate"
+              >
+                <Dices class="h-3.5 w-3.5" />
+                <span>随机生成</span>
+              </button>
+            </div>
           </div>
           <div class="flex items-center gap-1.5">
             <UiInput
@@ -99,9 +119,8 @@
               v-model="newToken"
               :type="showNew ? 'text' : 'password'"
               mono
-              secret
-              name="xlg-new-token"
-              autocomplete="off"
+              name="new-password"
+              autocomplete="new-password"
               placeholder="输入至少 24 位新口令"
               :aria-invalid="errorField === 'new'"
               class="flex-1"
@@ -134,9 +153,8 @@
             v-model="confirmToken"
             :type="showNew ? 'text' : 'password'"
             mono
-            secret
-            name="xlg-confirm-token"
-            autocomplete="off"
+            name="confirm-password"
+            autocomplete="new-password"
             placeholder="再次输入新口令以确认"
             :aria-invalid="errorField === 'confirm'"
             @update:model-value="clearFieldError('confirm')"
@@ -160,9 +178,9 @@
 </template>
 
 <script setup lang="ts">
-import { ref, useId } from "vue";
+import { nextTick, ref, useId } from "vue";
 import { useRouter } from "vue-router";
-import { Dices, Eye, EyeOff, KeyRound, Moon, Sun } from "lucide-vue-next";
+import { Copy, Dices, Eye, EyeOff, KeyRound, Moon, Sun } from "lucide-vue-next";
 import { api } from "../api/workspace";
 import UiButton from "../components/ui/UiButton.vue";
 import UiCard from "../components/ui/UiCard.vue";
@@ -174,6 +192,7 @@ import {
 import { setCachedMe } from "../modules/auth";
 import { effectiveTheme, toggleTheme } from "../modules/theme";
 import { toast } from "../modules/toast";
+import { copyText } from "../utils/clipboard";
 
 const router = useRouter();
 const oldInputId = useId();
@@ -206,10 +225,20 @@ function handleGenerate(): void {
   toast.info("已生成 32 位高强度随机口令，请妥善保存");
 }
 
+async function handleCopyNew(): Promise<void> {
+  if (!newToken.value) return;
+  if (await copyText(newToken.value)) {
+    toast.success("已复制");
+  } else {
+    toast.error("复制失败");
+  }
+}
+
 async function submit(): Promise<void> {
+  const trimmedOld = oldToken.value.trim();
   const err = validateNewAdminToken(
     newToken.value,
-    oldToken.value,
+    trimmedOld,
     confirmToken.value,
   );
   if (err) {
@@ -219,9 +248,14 @@ async function submit(): Promise<void> {
   }
   errorField.value = null;
   errorMessage.value = "";
+  if (showOld.value || showNew.value) {
+    showOld.value = false;
+    showNew.value = false;
+    await nextTick();
+  }
   loading.value = true;
   try {
-    await api.changePassword(oldToken.value, newToken.value);
+    await api.changePassword(trimmedOld, newToken.value);
     setCachedMe({
       auth_required: true,
       must_change_password: false,

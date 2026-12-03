@@ -36,10 +36,17 @@ function requestUrl(error: AxiosError<ErrorBody>): string {
   return `${cfg.baseURL ?? ""}${cfg.url ?? ""}`;
 }
 
-function localizeServerMessage(code: string | undefined, msg: string): string {
+function localizeServerMessage(
+  code: string | undefined,
+  msg: string,
+  url: string,
+): string {
   const lower = msg.trim().toLowerCase();
-  if (lower === "invalid token" || lower === "missing authentication token") {
-    return "口令无效或登录已过期，请重新输入";
+  if (lower === "invalid token" || lower === "missing authentication token" || lower === "missing token") {
+    if (url.includes("/api/v1/auth/login")) {
+      return "口令无效，请核对后重新输入";
+    }
+    return "登录已过期，请重新登录";
   }
   if (lower === "old token is incorrect") {
     return "当前口令不正确";
@@ -64,10 +71,10 @@ function localizeServerMessage(code: string | undefined, msg: string): string {
 }
 
 /** Human-readable message for any failure, including ones without a JSON body. */
-function describeError(error: AxiosError<ErrorBody>): string {
+function describeError(error: AxiosError<ErrorBody>, url: string): string {
   const errObj = error.response?.data?.error;
   if (errObj?.message) {
-    return localizeServerMessage(errObj.code, errObj.message);
+    return localizeServerMessage(errObj.code, errObj.message, url);
   }
   if (!error.response) {
     if (error.code === "ECONNABORTED" || error.code === "ETIMEDOUT") {
@@ -84,10 +91,10 @@ http.interceptors.response.use(
   async (error: AxiosError<ErrorBody>) => {
     const status = error.response?.status;
     const code = error.response?.data?.error?.code;
-    const message = describeError(error);
+    const url = requestUrl(error);
+    const message = describeError(error, url);
     // Callers that show their own banner read `err.message`.
     error.message = message;
-    const url = requestUrl(error);
     const isMeProbe = url.includes("/api/v1/auth/me");
     const silent = error.config?.silent === true || error.code === "ERR_CANCELED";
     const { default: router } = await import("../router");

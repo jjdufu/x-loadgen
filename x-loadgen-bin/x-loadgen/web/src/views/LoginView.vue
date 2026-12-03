@@ -38,7 +38,17 @@
         </p>
       </div>
 
-      <form class="space-y-4" autocomplete="off" @submit.prevent="submit">
+      <form class="space-y-4" @submit.prevent="submit">
+        <input
+          type="text"
+          name="username"
+          autocomplete="username"
+          value="admin"
+          readonly
+          tabindex="-1"
+          aria-hidden="true"
+          class="sr-only"
+        />
         <div class="space-y-1.5">
           <label
             :for="tokenInputId"
@@ -52,9 +62,8 @@
               v-model="token"
               :type="show ? 'text' : 'password'"
               mono
-              secret
-              name="xlg-admin-token"
-              autocomplete="off"
+              name="password"
+              autocomplete="current-password"
               placeholder="输入管理员口令..."
               :aria-invalid="Boolean(fieldError)"
               class="flex-1"
@@ -89,7 +98,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, useId } from "vue";
+import { nextTick, ref, useId } from "vue";
 import { useRouter } from "vue-router";
 import { Eye, EyeOff, Moon, Sun } from "lucide-vue-next";
 import { api } from "../api/workspace";
@@ -107,14 +116,19 @@ const loading = ref(false);
 const fieldError = ref("");
 
 async function submit(): Promise<void> {
-  if (!token.value) {
+  const normalized = token.value.trim();
+  if (!normalized) {
     fieldError.value = "请输入管理员口令";
     return;
   }
   fieldError.value = "";
+  if (show.value) {
+    show.value = false;
+    await nextTick();
+  }
   loading.value = true;
   try {
-    const res = await api.login(token.value);
+    const res = await api.login(normalized);
     setCachedMe({
       auth_required: true,
       must_change_password: res.must_change_password,
