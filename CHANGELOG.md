@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.8.1](https://github.com/jjdufu/x-loadgen/compare/v0.8.0...v0.8.1) (2026-12-03)
+
+### Bug Fixes
+
+* **auth:** 修复改密后浏览器自动保存错位、登录容错首尾空白并补充一键复制 ([74bd556](https://github.com/jjdufu/x-loadgen/commit/74bd556cdcb3f1cbc104cc0882707ed09dfc6b9f))
+
 ## [0.8.0](https://github.com/jjdufu/x-loadgen/compare/v0.7.1...v0.8.0) (2026-11-28)
 
 ### ⚠ BREAKING CHANGES
