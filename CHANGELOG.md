@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.8.4](https://github.com/jjdufu/x-loadgen/compare/v0.8.3...v0.8.4) (2026-12-04)
+
+### Features
+
+* **engine:** 支持随机加权选路、动态并发/QPS波动仿真、长跑采样熔断与集合幂等同步 ([e15a525](https://github.com/jjdufu/x-loadgen/commit/e15a5252f1e787c63824d17f578cf9453103dd11))
+
+### Bug Fixes
+
+* **web:** 根治弹窗、下拉框与后台页抢夺焦点问题 ([52c808e](https://github.com/jjdufu/x-loadgen/commit/52c808e06af01eef1716235900518ec1b23596e2))
+
 ## [0.8.3](https://github.com/jjdufu/x-loadgen/compare/v0.8.2...v0.8.3) (2026-12-04)
 
 ### Features
