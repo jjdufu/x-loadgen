@@ -1,28 +1,29 @@
 <template>
-  <div class="min-h-0 w-full flex-1 overflow-y-auto bg-background">
-    <div class="mx-auto max-w-7xl space-y-6 p-4 sm:p-6 lg:p-8">
+  <div class="min-h-0 w-full flex-1 overflow-y-auto bg-surface">
+    <div class="mx-auto max-w-[1440px] space-y-3.5 px-3 py-4 sm:px-5">
+      <!-- Load / Refresh Error Alerts -->
       <div
         v-if="loadError && run"
         role="alert"
-        class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-rose-300 bg-rose-50 px-4 py-3 text-sm text-rose-700 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-300"
+        class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-300 bg-rose-50 px-3.5 py-2 text-xs text-rose-700 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-300"
       >
         <span>报告数据加载失败：{{ loadError }}</span>
-        <UiButton variant="outline" size="sm" @click="loadRun">重试</UiButton>
+        <UiButton variant="outline" size="xs" @click="loadRun">重试</UiButton>
       </div>
       <div
         v-else-if="refreshError && run"
         role="status"
-        class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-300 bg-amber-50 px-4 py-2.5 text-xs text-amber-800 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-300"
+        class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs text-amber-800 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-300"
       >
         <span class="min-w-0 break-words">
           刷新失败{{ isRunning ? "（自动重试中）" : "" }}：{{ refreshError }}
         </span>
-        <UiButton variant="outline" size="sm" @click="retryRefresh">重试</UiButton>
+        <UiButton variant="outline" size="xs" @click="retryRefresh">重试</UiButton>
       </div>
 
-      <!-- Top Header & Controls -->
-      <div class="flex flex-wrap items-start justify-between gap-4">
-        <div class="min-w-0 space-y-1.5">
+      <!-- Compact Top Header & Actions (Mazbri airy open topbar, zero bottom line) -->
+      <div class="flex flex-wrap items-center justify-between gap-3 pb-0.5">
+        <div class="min-w-0 space-y-1">
           <div class="flex flex-wrap items-center gap-2">
             <UiButton
               variant="outline"
@@ -32,20 +33,11 @@
             >
               <ArrowLeft class="h-4 w-4" />
             </UiButton>
-            <h1 class="min-w-0 break-words text-lg font-semibold tracking-tight text-foreground sm:text-xl">
+            <h1 class="min-w-0 break-words text-base font-semibold tracking-tight text-foreground sm:text-lg">
               {{ run?.title || "压测报告" }}
             </h1>
             <UiBadge v-if="run" :variant="runStatusBadgeVariant(run.status)">
               {{ formatRunStatus(run.status) }}
-            </UiBadge>
-            <UiBadge v-if="shapeLabel" variant="outline" class="font-mono text-[11px]">
-              {{ shapeLabel }}
-            </UiBadge>
-            <UiBadge
-              v-if="apdex?.score != null"
-              :variant="apdex.score >= 0.85 ? 'success' : apdex.score >= 0.7 ? 'warning' : 'destructive'"
-            >
-              Apdex {{ apdex.score.toFixed(3) }}
             </UiBadge>
             <UiBadge
               v-if="run?.verdict && run.verdict.result !== 'none'"
@@ -54,20 +46,19 @@
               SLA {{ formatVerdictResult(run.verdict.result) }}
             </UiBadge>
           </div>
-          <p class="flex flex-wrap gap-x-3 gap-y-0.5 font-mono text-xs text-muted-foreground tabular-nums sm:pl-10">
-            <span class="break-all">ID {{ id }}</span>
-            <template v-if="run">
-              <span>{{ formatRunMode(run.mode) }}</span>
-              <span>{{ run.processes ?? 1 }} 进程</span>
-              <span v-if="run.environment_name">环境 {{ run.environment_name }}</span>
-              <span v-if="summary?.effective_elapsed_ms != null">
-                有效时长 {{ formatDurationMs(summary.effective_elapsed_ms) }}
-              </span>
-            </template>
-          </p>
+          <div class="flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-[11px] text-muted-foreground tabular-nums sm:pl-9">
+            <span v-if="run?.environment_name">环境 <strong class="text-foreground">{{ run.environment_name }}</strong></span>
+            <span v-if="gatewayBaseUrl">网关 <strong class="text-foreground">{{ gatewayBaseUrl }}</strong></span>
+            <span v-if="run?.started_at">时间 {{ formatTimeMs(run.started_at) }}</span>
+            <span v-if="summary?.effective_elapsed_ms != null">时长 {{ formatDurationMs(summary.effective_elapsed_ms) }}</span>
+            <span v-if="run">
+              {{ run.current_qps ? `${run.current_qps} QPS` : "不限速" }} · {{ run.current_concurrency ?? "-" }} 并发 · {{ run.processes ?? 1 }} 进程
+            </span>
+            <span class="opacity-70">ID {{ id.slice(0, 8) }}</span>
+          </div>
         </div>
 
-        <div v-if="run" class="flex flex-wrap items-center gap-2">
+        <div v-if="run" class="flex flex-wrap items-center gap-1.5">
           <UiButton
             v-if="isRunning"
             variant="destructive"
@@ -88,12 +79,7 @@
             <Play class="h-3.5 w-3.5" />
             <span>{{ actionBusy === "resume" ? "恢复中…" : "续跑" }}</span>
           </UiButton>
-          <UiButton
-            variant="default"
-            size="sm"
-            :loading="replaying"
-            @click="handleRerun"
-          >
+          <UiButton variant="default" size="sm" :loading="replaying" @click="handleRerun">
             <RotateCcw v-if="!replaying" class="h-3.5 w-3.5" />
             <span>重跑</span>
           </UiButton>
@@ -129,489 +115,685 @@
       <UiCard
         v-if="loadError && !run"
         role="alert"
-        class="space-y-4 p-8 text-center"
+        class="space-y-3 p-6 text-center"
       >
-        <h2 class="text-base font-semibold text-foreground">加载失败</h2>
-        <p class="mx-auto max-w-md break-words text-sm text-muted-foreground">{{ loadError }}</p>
-        <div class="flex justify-center gap-2.5">
-          <UiButton variant="outline" size="sm" @click="router.push({ name: 'runs' })">
-            返回列表
-          </UiButton>
+        <h2 class="text-sm font-semibold text-foreground">加载失败</h2>
+        <p class="mx-auto max-w-md break-words text-xs text-muted-foreground">{{ loadError }}</p>
+        <div class="flex justify-center gap-2">
+          <UiButton variant="outline" size="sm" @click="router.push({ name: 'runs' })">返回</UiButton>
           <UiButton variant="default" size="sm" @click="loadRun">重试</UiButton>
         </div>
       </UiCard>
 
-      <UiCard v-else-if="!run" class="p-10 text-center text-sm text-muted-foreground">
+      <UiCard v-else-if="!run" class="p-8 text-center text-sm text-muted-foreground">
         加载中…
       </UiCard>
 
       <template v-else>
-        <!-- Error & Data Integrity Banners -->
+        <!-- Error & Integrity Banners -->
         <div
           v-if="run.error"
-          class="rounded-lg border border-rose-500/30 bg-rose-500/10 px-4 py-3 font-mono text-xs text-rose-700 dark:text-rose-400"
+          class="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3.5 py-2 font-mono text-xs text-rose-700 dark:text-rose-400"
         >
           任务错误：{{ run.error }}
         </div>
         <div
           v-if="integrityWarnings.length"
-          class="rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-2.5 font-mono text-xs text-amber-800 dark:text-amber-300"
+          class="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3.5 py-2 font-mono text-xs text-amber-800 dark:text-amber-300"
         >
           数据完整性提示：{{ integrityWarnings.join("；") }}
         </div>
 
-        <!-- 12-Card Executive KPI Grid -->
-        <div class="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
-          <UiCard
-            v-for="card in metricCards"
-            :key="card.label"
-            class="min-w-0 space-y-1 p-3 sm:p-3.5"
-          >
-            <div class="truncate text-xs font-medium text-muted-foreground">
-              {{ card.label }}
-            </div>
-            <div
-              class="truncate font-mono text-lg font-semibold tracking-tight tabular-nums"
-              :class="card.colorClass ?? 'text-foreground'"
-              :title="String(card.value)"
-            >
-              {{ card.value }}
-            </div>
-            <div v-if="card.sub" class="truncate font-mono text-[11px] text-muted-foreground tabular-nums">
-              {{ card.sub }}
-            </div>
-          </UiCard>
-        </div>
-
-        <!-- Live Traffic Tuner Card -->
-        <UiCard v-if="isRunning" class="p-4">
-          <form class="flex flex-wrap items-end gap-4" @submit.prevent="applyTrafficPatch">
-            <div class="space-y-1.5">
-              <label class="block text-xs font-medium text-muted-foreground whitespace-nowrap">
-                目标 QPS
-              </label>
+        <!-- Live Traffic Tuner (running only) -->
+        <UiCard v-if="isRunning" class="px-3.5 py-2.5">
+          <form class="flex flex-wrap items-end gap-3" @submit.prevent="applyTrafficPatch">
+            <div class="space-y-1">
+              <label class="block text-[11px] font-medium text-muted-foreground">目标 QPS</label>
               <UiInput
                 :model-value="tuneQps"
                 type="number"
                 min="1"
+                size="sm"
                 mono
                 :disabled="actionBusy === 'tune'"
-                class="w-36"
+                class="w-32"
                 @update:model-value="(v) => (tuneQps = Math.max(1, Number(v) || 1))"
               />
             </div>
-            <div class="space-y-1.5">
-              <label class="block text-xs font-medium text-muted-foreground whitespace-nowrap">
-                并发上限
-              </label>
+            <div class="space-y-1">
+              <label class="block text-[11px] font-medium text-muted-foreground">并发上限</label>
               <UiInput
                 :model-value="tuneConcurrency"
                 type="number"
                 min="1"
+                size="sm"
                 mono
                 :disabled="actionBusy === 'tune'"
-                class="w-36"
+                class="w-32"
                 @update:model-value="(v) => (tuneConcurrency = Math.max(1, Number(v) || 1))"
               />
             </div>
-            <UiButton type="submit" variant="default" :disabled="actionBusy !== null">
+            <UiButton type="submit" variant="default" size="sm" :disabled="actionBusy !== null">
               {{ actionBusy === "tune" ? "下发中…" : "应用" }}
             </UiButton>
           </form>
         </UiCard>
 
-        <!-- Full Charts Matrix + Adaptive Protocol Breakdown -->
-        <ReportChartsGrid
-          :series="lastSeries"
-          :breakdown="breakdown"
-          :timeline="timeline"
-          :windows="windows"
-          :apdex="apdex"
-        />
-
-        <!-- Async Callback Reconciliation -->
-        <ReportCallbacksSection v-if="callbacksReport" :callbacks="callbacksReport" />
-
-        <!-- Bottom Detailed Explorer Card -->
-        <UiCard class="overflow-hidden">
-          <div
-            class="flex h-11 items-center gap-1 overflow-x-auto border-b border-border bg-surface/50 px-4 select-none"
-            role="tablist"
+        <!-- 5-Card Executive KPI Strip (tight, zero redundancy) -->
+        <div class="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-5">
+          <UiCard
+            v-for="card in kpiCards"
+            :key="card.label"
+            class="min-w-0 space-y-0.5 p-3"
           >
-            <button
-              v-for="tab in detailTabs"
-              :key="tab.id"
-              type="button"
-              role="tab"
-              :aria-selected="activeDetailTab === tab.id"
-              class="relative inline-flex h-full cursor-pointer items-center gap-1.5 rounded-t-md px-3 text-xs font-medium whitespace-nowrap transition-colors duration-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60"
-              :class="
-                activeDetailTab === tab.id
-                  ? 'text-foreground hover:bg-hover-bg'
-                  : 'text-muted-foreground hover:bg-hover-bg hover:text-foreground active:bg-active-bg'
-              "
-              @click="activeDetailTab = tab.id"
+            <div class="truncate text-[11px] font-medium text-muted-foreground">
+              {{ card.label }}
+            </div>
+            <div
+              class="truncate font-mono text-base font-semibold tracking-tight tabular-nums sm:text-lg"
+              :class="card.colorClass ?? 'text-foreground'"
+              :title="String(card.value)"
             >
-              <span>{{ tab.label }}</span>
-              <span
-                v-if="tab.count"
-                class="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-foreground tabular-nums"
-              >
-                {{ tab.count }}
+              {{ card.value }}
+            </div>
+            <div
+              v-if="card.sub"
+              class="truncate font-mono text-[11px] text-muted-foreground tabular-nums"
+              :title="card.sub"
+            >
+              {{ card.sub }}
+            </div>
+          </UiCard>
+        </div>
+
+        <!-- HERO: JMeter-Style Product Aggregate Table (Mazbri borderless header + rounded thead, zero horizontal scroll) -->
+        <UiCard class="overflow-hidden">
+          <div class="flex flex-wrap items-center justify-between gap-2 px-4 pt-3.5 pb-2">
+            <div class="flex items-center gap-2">
+              <h2 class="text-[13px] font-semibold text-foreground">压测产品汇总</h2>
+              <span class="font-mono text-[11px] text-muted-foreground tabular-nums">
+                {{ productRows.length }} 个产品
               </span>
+            </div>
+            <div v-if="statusEntries.length" class="flex flex-wrap items-center gap-1.5 font-mono text-[11px] tabular-nums">
               <span
-                v-if="activeDetailTab === tab.id"
-                class="absolute inset-x-2 bottom-0 h-[2px] rounded-full bg-foreground"
-              />
-            </button>
-          </div>
-
-          <!-- 1. Breakdown -->
-          <div v-if="activeDetailTab === 'breakdown'" class="space-y-5 p-5 text-xs">
-            <div v-if="!breakdown" class="py-6 text-center text-sm text-muted-foreground">
-              暂无分项统计
-            </div>
-            <template v-else>
-              <div
-                v-for="section in breakdownSections"
-                :key="section.title"
-                class="overflow-x-auto"
+                v-for="[code, cnt] in statusEntries"
+                :key="code"
+                class="rounded-full px-2 py-0.5"
+                :class="
+                  code.startsWith('2')
+                    ? 'bg-[var(--status-ok-bg)] text-[var(--status-ok-fg)]'
+                    : 'bg-[var(--status-err-bg)] text-[var(--status-err-fg)]'
+                "
               >
-                <div class="mb-2 font-medium text-foreground">{{ section.title }}</div>
-                <table class="w-full border-collapse text-left font-mono tabular-nums">
-                  <thead>
-                    <tr class="border-b border-border text-muted-foreground">
-                      <th class="py-2 pr-3 font-medium">{{ section.label }}</th>
-                      <th class="py-2 pr-3 font-medium">样本</th>
-                      <th class="py-2 pr-3 font-medium">占比</th>
-                      <th class="py-2 pr-3 font-medium">QPS</th>
-                      <th class="py-2 pr-3 font-medium">错误率</th>
-                      <th class="py-2 pr-3 font-medium">Avg</th>
-                      <th class="py-2 pr-3 font-medium">P50</th>
-                      <th class="py-2 pr-3 font-medium">P90</th>
-                      <th class="py-2 pr-3 font-medium">P95</th>
-                      <th class="py-2 pr-3 font-medium">P99</th>
-                      <th class="py-2 pr-3 font-medium">Max</th>
-                      <th class="py-2 font-medium">均体</th>
-                    </tr>
-                  </thead>
-                  <tbody class="divide-y divide-border">
-                    <tr v-for="g in section.rows" :key="g.product_id ?? g.tenant">
-                      <td class="py-2 pr-3 text-foreground">{{ g.product_id ?? g.tenant }}</td>
-                      <td class="py-2 pr-3">{{ g.samples }}</td>
-                      <td class="py-2 pr-3 text-muted-foreground">{{ g.share_pct != null ? `${g.share_pct}%` : "-" }}</td>
-                      <td class="py-2 pr-3">{{ g.qps != null ? g.qps.toFixed(1) : "-" }}</td>
-                      <td
-                        class="py-2 pr-3"
-                        :class="(g.error_rate ?? 0) > 0 ? 'text-rose-600 dark:text-rose-400' : 'text-emerald-600 dark:text-emerald-400'"
-                      >
-                        {{ g.error_rate != null ? `${(g.error_rate * 100).toFixed(2)}%` : "0.00%" }}
-                      </td>
-                      <td class="py-2 pr-3">{{ formatLatencyUs(g.avg_us) }}</td>
-                      <td class="py-2 pr-3">{{ formatLatencyUs(g.p50_us) }}</td>
-                      <td class="py-2 pr-3">{{ formatLatencyUs(g.p90_us) }}</td>
-                      <td class="py-2 pr-3">{{ formatLatencyUs(g.p95_us) }}</td>
-                      <td class="py-2 pr-3">{{ formatLatencyUs(g.p99_us) }}</td>
-                      <td class="py-2 pr-3">{{ formatLatencyUs(g.max_us) }}</td>
-                      <td class="py-2 text-muted-foreground">{{ formatBytes(g.avg_bytes) }}</td>
-                    </tr>
-                  </tbody>
-                </table>
-              </div>
-
-              <div>
-                <div class="mb-2 font-medium text-foreground">HTTP 状态码分布</div>
-                <div class="flex flex-wrap gap-2 font-mono">
-                  <span
-                    v-for="[code, n] in Object.entries(breakdown.status_codes)"
-                    :key="code"
-                    class="rounded border border-border px-2 py-1"
-                  >
-                    {{ code === "none" ? "无响应" : code }} × {{ n }}
-                  </span>
-                </div>
-              </div>
-
-              <div class="overflow-x-auto">
-                <div class="mb-2 font-medium text-foreground">
-                  错误 Top {{ breakdown.top_errors.length }}
-                </div>
-                <div v-if="breakdown.top_errors.length === 0" class="text-muted-foreground">
-                  无失败样本
-                </div>
-                <table v-else class="w-full border-collapse text-left font-mono">
-                  <thead>
-                    <tr class="border-b border-border text-muted-foreground">
-                      <th class="py-2 pr-4 font-medium">分类</th>
-                      <th class="py-2 pr-4 font-medium">错误</th>
-                      <th class="py-2 pr-4 font-medium">次数</th>
-                      <th class="py-2 pr-4 font-medium">占失败比</th>
-                      <th class="py-2 font-medium">状态码</th>
-                    </tr>
-                  </thead>
-                  <tbody class="divide-y divide-border">
-                    <tr v-for="e in breakdown.top_errors" :key="`${e.error_class}|${e.error}`">
-                      <td class="py-2 pr-4 text-foreground">{{ e.error_class }}</td>
-                      <td class="max-w-xl break-all py-2 pr-4 text-rose-600 dark:text-rose-400">{{ e.error }}</td>
-                      <td class="py-2 pr-4 tabular-nums">{{ e.count }}</td>
-                      <td class="py-2 pr-4 tabular-nums text-muted-foreground">
-                        {{ e.share_pct != null ? `${e.share_pct}%` : "-" }}
-                      </td>
-                      <td class="py-2 tabular-nums">
-                        {{ Object.entries(e.http_status).map(([c, n]) => `${c}×${n}`).join(" ") }}
-                      </td>
-                    </tr>
-                  </tbody>
-                </table>
-              </div>
-            </template>
+                HTTP {{ code === "none" ? "无响应" : code }} × {{ cnt }}
+              </span>
+            </div>
           </div>
 
-          <!-- 2. Samples Explorer -->
-          <div v-else-if="activeDetailTab === 'samples'" class="space-y-4 p-4 sm:p-5">
-            <div class="flex flex-wrap items-end gap-3 border-b border-border pb-4">
-              <div class="space-y-1">
-                <label class="block text-xs font-medium text-muted-foreground whitespace-nowrap">
-                  结果状态
-                </label>
-                <UiSelect v-model="sampleFilterSuccess" size="sm" wrapper-class="w-32" aria-label="结果状态">
-                  <option value="all">全部</option>
-                  <option value="false">仅失败</option>
-                  <option value="true">仅成功</option>
-                </UiSelect>
-              </div>
-              <div class="space-y-1">
-                <label class="block text-xs font-medium text-muted-foreground whitespace-nowrap">
-                  错误分类
-                </label>
-                <UiSelect v-model="sampleFilterErrClass" size="sm" wrapper-class="w-40" aria-label="错误分类">
-                  <option value="">全部分类</option>
-                  <option v-for="c in ERROR_CLASSES" :key="c.value" :value="c.value">
-                    {{ c.label }}
-                  </option>
-                </UiSelect>
-              </div>
-              <div class="space-y-1">
-                <label class="block text-xs font-medium text-muted-foreground whitespace-nowrap">
-                  最低延迟 (ms)
-                </label>
-                <UiInput
-                  v-model="sampleFilterMinMs"
-                  type="number"
-                  min="0"
-                  size="sm"
-                  mono
-                  placeholder="0"
-                  aria-label="最低延迟"
-                  class="w-28"
-                />
-              </div>
-              <div class="space-y-1">
-                <label class="block text-xs font-medium text-muted-foreground whitespace-nowrap">
-                  租户
-                </label>
-                <UiInput
-                  v-model="sampleFilterTenant"
-                  size="sm"
-                  mono
-                  placeholder="tenant-a"
-                  aria-label="租户"
-                  class="w-32"
-                />
-              </div>
-              <div class="space-y-1">
-                <label class="block text-xs font-medium text-muted-foreground whitespace-nowrap">
-                  请求号 / 链路号
-                </label>
-                <UiInput
-                  v-model="sampleFilterId"
-                  size="sm"
-                  mono
-                  placeholder="request_id / trace_id"
-                  aria-label="请求号或链路号"
-                  class="w-64"
-                />
-              </div>
-              <UiButton variant="outline" size="sm" :disabled="sampleLoading" @click="loadSamples('search')">
-                检索
-              </UiButton>
-            </div>
+          <div v-if="productRows.length === 0" class="px-4 pb-6 pt-2 text-center text-xs text-muted-foreground">
+            暂无产品统计数据
+          </div>
 
-            <div v-if="samples.length === 0" class="py-10 text-center text-sm text-muted-foreground">
-              暂无匹配样本
-            </div>
+          <div v-else class="overflow-x-auto px-4 pb-3.5">
+            <table class="w-full border-collapse text-right font-mono text-xs tabular-nums">
+              <thead>
+                <tr class="bg-[var(--table-thead-bg)] text-[11px] text-muted-foreground">
+                  <th class="rounded-l-lg px-3 py-2 text-left font-sans font-medium">产品</th>
+                  <th class="px-2.5 py-2 font-medium">请求数</th>
+                  <th class="px-2.5 py-2 font-medium">失败 / 率</th>
+                  <th class="px-2.5 py-2 font-medium">QPS</th>
+                  <th class="px-2.5 py-2 font-medium">耗时 (均 / 极值)</th>
+                  <th class="px-2.5 py-2 font-medium">分位 (P50~P99)</th>
+                  <th class="px-2.5 py-2 font-medium">报文 (均 / 大)</th>
+                  <th class="rounded-r-lg px-3 py-2 font-medium">带宽 (发 / 收)</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-border/40">
+                <tr
+                  v-for="g in productRows"
+                  :key="g.product_id"
+                  class="transition-colors hover:bg-[var(--row-hover)]"
+                >
+                  <td
+                    class="px-3 py-2 text-left align-middle"
+                    :title="g.endpoint_path ? `${g.method ? g.method + ' ' : ''}${g.endpoint_path}` : undefined"
+                  >
+                    <div class="font-sans font-semibold text-foreground">
+                      {{ g.endpoint_name || g.product_id }}
+                    </div>
+                    <div
+                      v-if="g.product_id && g.product_id !== (g.endpoint_name || g.product_id)"
+                      class="mt-0.5 text-[11px] text-muted-foreground"
+                    >
+                      {{ g.product_id }}
+                    </div>
+                  </td>
+                  <td class="whitespace-nowrap px-2.5 py-2 align-middle">
+                    <div class="font-semibold text-foreground">{{ g.samples.toLocaleString() }}</div>
+                    <div class="mt-0.5 text-[11px] text-muted-foreground">
+                      {{ g.share_pct != null ? `${g.share_pct.toFixed(1)}%` : "-" }}
+                    </div>
+                  </td>
+                  <td
+                    class="whitespace-nowrap px-2.5 py-2 align-middle"
+                    :class="g.failure > 0 ? 'text-rose-600 dark:text-rose-400' : 'text-emerald-600 dark:text-emerald-400'"
+                  >
+                    <div class="font-semibold">{{ g.failure.toLocaleString() }}</div>
+                    <div class="mt-0.5 text-[11px] opacity-85">
+                      {{ g.error_rate != null ? `${(g.error_rate * 100).toFixed(2)}%` : "0.00%" }}
+                    </div>
+                  </td>
+                  <td class="whitespace-nowrap px-2.5 py-2 align-middle">
+                    <div class="font-semibold text-foreground">{{ g.qps != null ? g.qps.toFixed(1) : "-" }}</div>
+                    <div class="mt-0.5 text-[11px] text-muted-foreground">req/s</div>
+                  </td>
+                  <td class="whitespace-nowrap px-2.5 py-2 align-middle">
+                    <div class="font-semibold text-foreground">{{ formatLatencyUs(g.avg_us) }}</div>
+                    <div class="mt-0.5 text-[11px] text-muted-foreground">
+                      {{ formatLatencyUs(g.min_us) }} ~ {{ formatLatencyUs(g.max_us) }}
+                    </div>
+                  </td>
+                  <td class="whitespace-nowrap px-2.5 py-2 align-middle">
+                    <div>
+                      <span class="text-[11px] text-muted-foreground">P95</span>
+                      <span class="ml-1 font-semibold text-foreground">{{ formatLatencyUs(g.p95_us) }}</span>
+                      <span class="mx-1 text-border">·</span>
+                      <span class="text-[11px] text-muted-foreground">P99</span>
+                      <span class="ml-1 font-semibold text-foreground">{{ formatLatencyUs(g.p99_us) }}</span>
+                    </div>
+                    <div class="mt-0.5 text-[11px] text-muted-foreground">
+                      P50 {{ formatLatencyUs(g.p50_us) }} · P90 {{ formatLatencyUs(g.p90_us) }}
+                    </div>
+                  </td>
+                  <td class="whitespace-nowrap px-2.5 py-2 align-middle">
+                    <div>
+                      <span class="text-[11px] text-muted-foreground">发</span>
+                      <span class="ml-1 text-foreground">{{ formatBytes(g.avg_request_bytes) }}</span>
+                      <span class="ml-0.5 text-[11px] text-muted-foreground">({{ formatBytes(g.max_request_bytes) }})</span>
+                    </div>
+                    <div class="mt-0.5">
+                      <span class="text-[11px] text-muted-foreground">收</span>
+                      <span class="ml-1 text-foreground">{{ formatBytes(g.avg_bytes) }}</span>
+                      <span class="ml-0.5 text-[11px] text-muted-foreground">({{ formatBytes(g.max_bytes) }})</span>
+                    </div>
+                  </td>
+                  <td class="whitespace-nowrap px-3 py-2 align-middle">
+                    <div class="text-muted-foreground">↑ {{ formatRate(g.sent_bps) }}</div>
+                    <div class="mt-0.5 text-foreground">↓ {{ formatRate(g.recv_bps) }}</div>
+                  </td>
+                </tr>
+              </tbody>
+              <tfoot v-if="totalRow">
+                <tr class="bg-muted/55 text-foreground">
+                  <td class="rounded-l-lg px-3 py-2 text-left align-middle">
+                    <div class="font-sans font-semibold">合计 (TOTAL)</div>
+                    <div class="mt-0.5 text-[11px] font-normal text-muted-foreground">
+                      {{ productRows.length }} 个产品
+                    </div>
+                  </td>
+                  <td class="whitespace-nowrap px-2.5 py-2 align-middle">
+                    <div class="font-semibold">{{ totalRow.samples.toLocaleString() }}</div>
+                    <div class="mt-0.5 text-[11px] font-normal text-muted-foreground">100%</div>
+                  </td>
+                  <td
+                    class="whitespace-nowrap px-2.5 py-2 align-middle"
+                    :class="totalRow.failure > 0 ? 'text-rose-600 dark:text-rose-400' : 'text-emerald-600 dark:text-emerald-400'"
+                  >
+                    <div class="font-semibold">{{ totalRow.failure.toLocaleString() }}</div>
+                    <div class="mt-0.5 text-[11px] font-normal">
+                      {{ totalRow.error_rate != null ? `${(totalRow.error_rate * 100).toFixed(2)}%` : "0.00%" }}
+                    </div>
+                  </td>
+                  <td class="whitespace-nowrap px-2.5 py-2 align-middle">
+                    <div class="font-semibold">{{ totalRow.qps != null ? totalRow.qps.toFixed(1) : "-" }}</div>
+                    <div class="mt-0.5 text-[11px] font-normal text-muted-foreground">req/s</div>
+                  </td>
+                  <td class="whitespace-nowrap px-2.5 py-2 align-middle">
+                    <div class="font-semibold">{{ formatLatencyUs(totalRow.avg_us) }}</div>
+                    <div class="mt-0.5 text-[11px] font-normal text-muted-foreground">
+                      {{ formatLatencyUs(totalRow.min_us) }} ~ {{ formatLatencyUs(totalRow.max_us) }}
+                    </div>
+                  </td>
+                  <td class="whitespace-nowrap px-2.5 py-2 align-middle">
+                    <div class="font-semibold">
+                      <span class="text-[11px] font-normal text-muted-foreground">P95</span>
+                      <span class="ml-1">{{ formatLatencyUs(totalRow.p95_us) }}</span>
+                      <span class="mx-1 font-normal text-border">·</span>
+                      <span class="text-[11px] font-normal text-muted-foreground">P99</span>
+                      <span class="ml-1">{{ formatLatencyUs(totalRow.p99_us) }}</span>
+                    </div>
+                    <div class="mt-0.5 text-[11px] font-normal text-muted-foreground">
+                      P50 {{ formatLatencyUs(totalRow.p50_us) }} · P90 {{ formatLatencyUs(totalRow.p90_us) }}
+                    </div>
+                  </td>
+                  <td class="whitespace-nowrap px-2.5 py-2 align-middle">
+                    <div>
+                      <span class="text-[11px] font-normal text-muted-foreground">发</span>
+                      <span class="ml-1 font-semibold">{{ formatBytes(totalRow.avg_request_bytes) }}</span>
+                      <span class="ml-0.5 text-[11px] font-normal text-muted-foreground">({{ formatBytes(totalRow.max_request_bytes) }})</span>
+                    </div>
+                    <div class="mt-0.5">
+                      <span class="text-[11px] font-normal text-muted-foreground">收</span>
+                      <span class="ml-1 font-semibold">{{ formatBytes(totalRow.avg_bytes) }}</span>
+                      <span class="ml-0.5 text-[11px] font-normal text-muted-foreground">({{ formatBytes(totalRow.max_bytes) }})</span>
+                    </div>
+                  </td>
+                  <td class="whitespace-nowrap rounded-r-lg px-3 py-2 align-middle">
+                    <div class="font-normal text-muted-foreground">↑ {{ formatRate(totalRow.sent_bps) }}</div>
+                    <div class="mt-0.5 font-semibold">↓ {{ formatRate(totalRow.recv_bps) }}</div>
+                  </td>
+                </tr>
+              </tfoot>
+            </table>
+          </div>
+        </UiCard>
 
-            <div v-else class="overflow-x-auto">
-              <table class="w-full border-collapse whitespace-nowrap text-left font-mono text-xs">
+        <!-- SLA Verdict & Top Errors (Mazbri borderless matte tiles, zero table lines) -->
+        <div
+          v-if="slaRows.length > 0 || topErrors.length > 0"
+          class="grid grid-cols-1 gap-3"
+          :class="slaRows.length > 0 && topErrors.length > 0 ? 'lg:grid-cols-2' : ''"
+        >
+          <UiCard v-if="slaRows.length > 0" class="px-4 py-3.5">
+            <div class="mb-2.5 flex items-center justify-between gap-2">
+              <div class="flex items-center gap-2">
+                <h2 class="text-[13px] font-semibold text-foreground">SLA 达标对照</h2>
+                <span class="font-mono text-[11px] text-muted-foreground tabular-nums">
+                  {{ slaRows.filter((r) => r.passed).length }}/{{ slaRows.length }} 项达标
+                </span>
+              </div>
+              <UiBadge v-if="run.verdict" :variant="verdictVariant(run.verdict.result)">
+                {{ formatVerdictResult(run.verdict.result) }}
+              </UiBadge>
+            </div>
+            <div
+              class="grid gap-2.5"
+              :class="
+                topErrors.length > 0
+                  ? 'grid-cols-1 sm:grid-cols-2'
+                  : slaRows.length <= 2
+                    ? 'grid-cols-1 sm:grid-cols-2'
+                    : slaRows.length === 3
+                      ? 'grid-cols-1 sm:grid-cols-3'
+                      : 'grid-cols-2 lg:grid-cols-4'
+              "
+            >
+              <div
+                v-for="row in slaRows"
+                :key="row.key"
+                class="flex items-center justify-between gap-3 rounded-lg px-3.5 py-2.5"
+                :class="row.passed ? 'bg-muted/55' : 'bg-[var(--status-err-bg)]'"
+              >
+                <div class="min-w-0">
+                  <div class="flex items-center gap-1.5 text-xs font-medium text-foreground">
+                    <CheckCircle2
+                      v-if="row.passed"
+                      class="h-3.5 w-3.5 shrink-0 text-[var(--status-ok-fg)]"
+                    />
+                    <XCircle
+                      v-else
+                      class="h-3.5 w-3.5 shrink-0 text-[var(--status-err-fg)]"
+                    />
+                    <span class="truncate">{{ row.label }}</span>
+                  </div>
+                  <div class="mt-0.5 pl-5 font-mono text-[11px] text-muted-foreground tabular-nums">
+                    目标 {{ row.wanted }}
+                  </div>
+                </div>
+                <div class="shrink-0 text-right font-mono tabular-nums">
+                  <div
+                    class="text-sm font-semibold"
+                    :class="row.passed ? 'text-foreground' : 'text-[var(--status-err-fg)]'"
+                  >
+                    {{ row.actual }}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </UiCard>
+
+          <UiCard v-if="topErrors.length > 0" class="overflow-hidden">
+            <div class="flex items-center justify-between px-4 pt-3.5 pb-2">
+              <h2 class="text-[13px] font-semibold text-[var(--status-err-fg)]">
+                异常错误汇总 ({{ topErrors.length }})
+              </h2>
+            </div>
+            <div class="overflow-x-auto px-4 pb-3.5">
+              <table class="w-full border-collapse text-left font-mono text-xs tabular-nums">
                 <thead>
-                  <tr class="border-b border-border text-muted-foreground">
-                    <th class="py-2.5 pr-3 font-medium">进程#序号</th>
-                    <th class="py-2.5 pr-3 font-medium">开始时间</th>
-                    <th class="py-2.5 pr-3 font-medium">接口</th>
-                    <th class="py-2.5 pr-3 font-medium">状态</th>
-                    <th class="py-2.5 pr-3 font-medium">总耗时</th>
-                    <th class="py-2.5 pr-3 font-medium">TTFB / 传输</th>
-                    <th class="py-2.5 pr-3 font-medium">字节</th>
-                    <th class="py-2.5 pr-3 font-medium">请求号 / 链路号</th>
-                    <th class="py-2.5 font-medium">诊断</th>
+                  <tr class="bg-[var(--table-thead-bg)] text-[11px] text-muted-foreground">
+                    <th class="rounded-l-lg px-3 py-1.5 font-sans font-medium">分类</th>
+                    <th class="px-3 py-1.5 font-sans font-medium">错误信息</th>
+                    <th class="px-3 py-1.5 font-medium">次数</th>
+                    <th class="rounded-r-lg px-3 py-1.5 font-medium">状态码</th>
                   </tr>
                 </thead>
-                <tbody class="divide-y divide-border">
-                  <template v-for="s in samples" :key="`${s.worker}-${s.seq}`">
-                    <tr
-                      class="transition-colors hover:bg-accent-soft-hover"
-                      :class="s.response_body ? 'cursor-pointer' : ''"
-                      @click="toggleSampleBody(s)"
-                    >
-                      <td class="py-2 pr-3 text-muted-foreground tabular-nums">w{{ s.worker }}#{{ s.seq }}</td>
-                      <td class="py-2 pr-3 text-muted-foreground tabular-nums">{{ formatSampleTime(s.start_unix_ms) }}</td>
-                      <td class="py-2 pr-3 text-foreground">{{ s.product_name || s.product_id }}</td>
-                      <td class="py-2 pr-3">
-                        <span
-                          class="font-semibold"
-                          :class="s.success ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'"
-                        >
-                          {{ s.http_status ?? (s.success ? "成功" : "失败") }}
-                        </span>
-                      </td>
-                      <td class="py-2 pr-3 text-foreground tabular-nums">{{ formatLatencyUs(s.latency_us) }}</td>
-                      <td class="py-2 pr-3 text-muted-foreground tabular-nums">
-                        {{ formatLatencyUs(s.ttfb_us) }} / {{ formatLatencyUs(s.transfer_us) }}
-                        <span v-if="s.crypto_seal_us != null" class="ml-1 text-violet-600 dark:text-violet-400">
-                          (密 {{ formatLatencyUs((s.crypto_seal_us ?? 0) + (s.crypto_unseal_us ?? 0)) }})
-                        </span>
-                      </td>
-                      <td class="py-2 pr-3 text-muted-foreground tabular-nums">{{ formatBytes(s.response_bytes) }}</td>
-                      <td class="py-2 pr-3 text-[11px] leading-tight text-muted-foreground">
-                        <div class="select-all">{{ s.request_id || "-" }}</div>
-                        <div class="select-all">{{ s.trace_id || "-" }}</div>
-                      </td>
-                      <td class="max-w-sm truncate py-2 text-rose-600 dark:text-rose-400">
-                        <span v-if="s.response_body" class="mr-1 text-muted-foreground">
-                          {{ expandedSamples.has(sampleKey(s)) ? "▾" : "▸" }}
-                        </span>
-                        {{ s.error_class ? `[${s.error_class}] ` : "" }}{{ s.error ?? "" }}
-                      </td>
-                    </tr>
-                    <tr v-if="s.response_body && expandedSamples.has(sampleKey(s))">
-                      <td colspan="9" class="bg-muted/30 px-3 py-2">
-                        <pre class="max-h-64 overflow-auto whitespace-pre-wrap break-all text-[11px] text-foreground">{{ s.response_body }}</pre>
-                      </td>
-                    </tr>
-                  </template>
+                <tbody class="divide-y divide-border/40">
+                  <tr v-for="e in topErrors" :key="`${e.error_class}|${e.error}`" class="hover:bg-[var(--row-hover)]">
+                    <td class="px-3 py-2 text-foreground">{{ e.error_class }}</td>
+                    <td class="max-w-md break-all px-3 py-2 text-[var(--status-err-fg)]">{{ e.error }}</td>
+                    <td class="px-3 py-2">{{ e.count }}</td>
+                    <td class="px-3 py-2 text-muted-foreground">
+                      {{ Object.entries(e.http_status).map(([c, n]) => `${c}×${n}`).join(" ") }}
+                    </td>
+                  </tr>
                 </tbody>
               </table>
             </div>
+          </UiCard>
+        </div>
 
-            <div v-if="sampleNextCursor" class="flex justify-center pt-2">
-              <UiButton variant="outline" size="sm" :disabled="sampleLoading" @click="loadSamples('more')">
-                {{ sampleLoading ? "加载中…" : "加载更多" }}
-              </UiButton>
-            </div>
+        <!-- Core 2-Chart Row -->
+        <ReportCoreCharts :series="lastSeries" :timeline="timeline" />
+
+        <!-- Async Callback Reconciliation (only when configured) -->
+        <ReportCallbacksSection v-if="callbacksReport" :callbacks="callbacksReport" />
+
+        <!-- Tenant Summary Table (Mazbri borderless header + rounded thead, whisper row dividers) -->
+        <UiCard v-if="realTenantRows.length > 0" class="overflow-hidden">
+          <div class="flex items-center justify-between px-4 pt-3.5 pb-2">
+            <h2 class="text-[13px] font-semibold text-foreground">按租户汇总</h2>
+            <span class="font-mono text-[11px] text-muted-foreground tabular-nums">
+              {{ realTenantRows.length }} 家租户
+            </span>
           </div>
-
-          <!-- 3. Structured SLA Verdict Table -->
-          <div v-else-if="activeDetailTab === 'verdict'" class="space-y-4 p-5 text-sm">
-            <div
-              v-if="!run.verdict || run.verdict.result === 'none'"
-              class="py-6 text-muted-foreground"
-            >
-              未配置 SLA 门槛规则
-            </div>
-            <template v-else>
-              <div class="flex items-center gap-2 font-medium text-foreground">
-                <span>综合结论</span>
-                <UiBadge :variant="verdictVariant(run.verdict.result)">
-                  {{ formatVerdictResult(run.verdict.result) }}
-                </UiBadge>
-              </div>
-              <div class="overflow-x-auto">
-                <table class="w-full border-collapse text-left font-mono text-xs tabular-nums">
-                  <thead>
-                    <tr class="border-b border-border text-muted-foreground">
-                      <th class="py-2 pr-4 font-medium">规则项</th>
-                      <th class="py-2 pr-4 font-medium">目标阈值</th>
-                      <th class="py-2 pr-4 font-medium">实测值</th>
-                      <th class="py-2 font-medium">状态</th>
-                    </tr>
-                  </thead>
-                  <tbody class="divide-y divide-border">
-                    <tr v-for="row in slaRows" :key="row.key">
-                      <td class="py-2.5 pr-4 font-sans font-medium text-foreground">{{ row.label }}</td>
-                      <td class="py-2.5 pr-4 text-muted-foreground">{{ row.wanted }}</td>
-                      <td class="py-2.5 pr-4 text-foreground">{{ row.actual }}</td>
-                      <td class="py-2.5">
-                        <UiBadge :variant="row.passed ? 'success' : 'destructive'">
-                          {{ row.passed ? "通过" : "未达标" }}
-                        </UiBadge>
-                      </td>
-                    </tr>
-                  </tbody>
-                </table>
-              </div>
-            </template>
-          </div>
-
-          <!-- 4. Loop Windows -->
-          <div v-else-if="activeDetailTab === 'windows'" class="overflow-x-auto p-5">
-            <div v-if="windows.length === 0" class="py-6 text-center text-sm text-muted-foreground">
-              无循环窗口记录
-            </div>
-            <table v-else class="w-full border-collapse text-left font-mono text-xs tabular-nums">
+          <div class="overflow-x-auto px-4 pb-3.5">
+            <table class="w-full border-collapse whitespace-nowrap text-right font-mono text-xs tabular-nums">
               <thead>
-                <tr class="border-b border-border text-muted-foreground">
-                  <th class="py-2.5 pr-4 font-medium">轮次</th>
-                  <th class="py-2.5 pr-4 font-medium">样本</th>
-                  <th class="py-2.5 pr-4 font-medium">成功</th>
-                  <th class="py-2.5 pr-4 font-medium">失败</th>
-                  <th class="py-2.5 pr-4 font-medium">P50</th>
-                  <th class="py-2.5 pr-4 font-medium">P95</th>
-                  <th class="py-2.5 font-medium">P99</th>
+                <tr class="bg-[var(--table-thead-bg)] text-[11px] text-muted-foreground">
+                  <th class="rounded-l-lg px-3 py-2 text-left font-sans font-medium">租户</th>
+                  <th class="px-2.5 py-2 font-medium">请求数</th>
+                  <th class="px-2.5 py-2 font-medium">失败 / 错误率</th>
+                  <th class="px-2.5 py-2 font-medium">QPS</th>
+                  <th class="px-2.5 py-2 font-medium">耗时 (均 / 最大)</th>
+                  <th class="px-2.5 py-2 font-medium">分位 (P50 / P95 / P99)</th>
+                  <th class="rounded-r-lg px-3 py-2 font-medium">报文均值 (发 / 收)</th>
                 </tr>
               </thead>
-              <tbody class="divide-y divide-border">
-                <tr v-for="w in windows" :key="w.window_index">
-                  <td class="py-2 pr-4 text-foreground">#{{ w.window_index }}</td>
-                  <td class="py-2 pr-4 text-foreground">{{ w.samples }}</td>
-                  <td class="py-2 pr-4 text-emerald-600 dark:text-emerald-400">{{ w.success }}</td>
-                  <td class="py-2 pr-4 text-rose-600 dark:text-rose-400">{{ w.failure }}</td>
-                  <td class="py-2 pr-4 text-foreground">{{ formatLatencyUs(w.p50_us) }}</td>
-                  <td class="py-2 pr-4 text-foreground">{{ formatLatencyUs(w.p95_us) }}</td>
-                  <td class="py-2 text-foreground">{{ formatLatencyUs(w.p99_us) }}</td>
+              <tbody class="divide-y divide-border/40">
+                <tr v-for="t in realTenantRows" :key="t.tenant" class="transition-colors hover:bg-[var(--row-hover)]">
+                  <td class="px-3 py-2 text-left font-medium text-foreground">{{ t.tenant }}</td>
+                  <td class="px-2.5 py-2">{{ t.samples }}</td>
+                  <td
+                    class="px-2.5 py-2"
+                    :class="t.failure > 0 ? 'text-[var(--status-err-fg)]' : 'text-[var(--status-ok-fg)]'"
+                  >
+                    {{ t.failure }} ({{ t.error_rate != null ? `${(t.error_rate * 100).toFixed(2)}%` : "0.00%" }})
+                  </td>
+                  <td class="px-2.5 py-2">{{ t.qps != null ? t.qps.toFixed(1) : "-" }}</td>
+                  <td class="px-2.5 py-2">
+                    <span class="text-foreground">{{ formatLatencyUs(t.avg_us) }}</span>
+                    <span class="mx-1 text-muted-foreground">/</span>
+                    <span class="text-muted-foreground">{{ formatLatencyUs(t.max_us) }}</span>
+                  </td>
+                  <td class="px-2.5 py-2">
+                    <span class="text-muted-foreground">{{ formatLatencyUs(t.p50_us) }}</span>
+                    <span class="mx-1 text-border">/</span>
+                    <span>{{ formatLatencyUs(t.p95_us) }}</span>
+                    <span class="mx-1 text-border">/</span>
+                    <span class="font-semibold text-foreground">{{ formatLatencyUs(t.p99_us) }}</span>
+                  </td>
+                  <td class="px-3 py-2 text-muted-foreground">
+                    {{ formatBytes(t.avg_request_bytes) }} / {{ formatBytes(t.avg_bytes) }}
+                  </td>
                 </tr>
               </tbody>
             </table>
           </div>
-
-          <!-- 5. Lifecycle Timeline -->
-          <div v-else-if="activeDetailTab === 'timeline'" class="divide-y divide-border p-5 text-xs">
-            <div v-if="formattedTimeline.length === 0" class="py-6 text-center text-sm text-muted-foreground">
-              暂无时间线事件
-            </div>
-            <div
-              v-for="ev in formattedTimeline"
-              :key="ev.id"
-              class="flex flex-wrap items-center justify-between gap-2 py-2.5"
-            >
-              <div class="min-w-0">
-                <span class="mr-3 font-medium text-foreground">{{ ev.label }}</span>
-                <span v-if="ev.detail" class="text-muted-foreground">{{ ev.detail }}</span>
-              </div>
-              <span class="font-mono text-muted-foreground tabular-nums">{{ ev.time }}</span>
-            </div>
-          </div>
-
-          <!-- 6. Redacted Snapshot -->
-          <div v-else class="p-5">
-            <CodeMirrorEditor
-              :model-value="snapshotJson"
-              language="json"
-              readonly
-              min-height="220px"
-              max-height="480px"
-            />
-          </div>
         </UiCard>
+
+        <!-- Collapsible Engineering Diagnostics Appendix (collapsed by default) -->
+        <details class="group overflow-hidden rounded-[10px] border border-border/75 bg-card shadow-[var(--card-shadow)]">
+          <summary
+            class="flex cursor-pointer items-center justify-between px-4 py-3 text-[13px] font-semibold text-foreground select-none transition-colors hover:bg-muted/40"
+          >
+            <span>工程诊断与明细（协议耗时拆解 · 样本检索 · 时间线 · 快照）</span>
+            <span class="font-mono text-[11px] font-normal text-muted-foreground">
+              展开查看
+            </span>
+          </summary>
+
+          <div class="border-t border-border">
+            <div
+              class="flex h-10 items-center gap-1 overflow-x-auto border-b border-border bg-surface/50 px-3 select-none"
+              role="tablist"
+            >
+              <button
+                v-for="tab in detailTabs"
+                :key="tab.id"
+                type="button"
+                role="tab"
+                :aria-selected="activeDetailTab === tab.id"
+                class="relative inline-flex h-full cursor-pointer items-center gap-1.5 px-3 text-xs font-medium whitespace-nowrap transition-colors"
+                :class="
+                  activeDetailTab === tab.id
+                    ? 'text-foreground'
+                    : 'text-muted-foreground hover:text-foreground'
+                "
+                @click="activeDetailTab = tab.id"
+              >
+                <span>{{ tab.label }}</span>
+                <span
+                  v-if="tab.count"
+                  class="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-foreground tabular-nums"
+                >
+                  {{ tab.count }}
+                </span>
+                <span
+                  v-if="activeDetailTab === tab.id"
+                  class="absolute inset-x-2 bottom-0 h-[2px] rounded-full bg-foreground"
+                />
+              </button>
+            </div>
+
+            <!-- Tab 1: Full Charts & Protocol Breakdown -->
+            <div v-if="activeDetailTab === 'charts'" class="p-4">
+              <ReportChartsGrid
+                :series="lastSeries"
+                :breakdown="breakdown"
+                :timeline="timeline"
+                :windows="windows"
+                :apdex="apdex"
+              />
+            </div>
+
+            <!-- Tab 2: Samples Explorer -->
+            <div v-else-if="activeDetailTab === 'samples'" class="space-y-3 p-4">
+              <div class="flex flex-wrap items-end gap-2.5 border-b border-border pb-3">
+                <div class="space-y-1">
+                  <label class="block text-[11px] font-medium text-muted-foreground">结果状态</label>
+                  <UiSelect v-model="sampleFilterSuccess" size="sm" wrapper-class="w-28" aria-label="结果状态">
+                    <option value="all">全部</option>
+                    <option value="false">仅失败</option>
+                    <option value="true">仅成功</option>
+                  </UiSelect>
+                </div>
+                <div class="space-y-1">
+                  <label class="block text-[11px] font-medium text-muted-foreground">错误分类</label>
+                  <UiSelect v-model="sampleFilterErrClass" size="sm" wrapper-class="w-36" aria-label="错误分类">
+                    <option value="">全部</option>
+                    <option v-for="c in ERROR_CLASSES" :key="c.value" :value="c.value">
+                      {{ c.label }}
+                    </option>
+                  </UiSelect>
+                </div>
+                <div class="space-y-1">
+                  <label class="block text-[11px] font-medium text-muted-foreground">最低延迟 (ms)</label>
+                  <UiInput
+                    v-model="sampleFilterMinMs"
+                    type="number"
+                    min="0"
+                    size="sm"
+                    mono
+                    placeholder="0"
+                    aria-label="最低延迟"
+                    class="w-24"
+                  />
+                </div>
+                <div class="space-y-1">
+                  <label class="block text-[11px] font-medium text-muted-foreground">租户</label>
+                  <UiInput
+                    v-model="sampleFilterTenant"
+                    size="sm"
+                    mono
+                    placeholder="tenant-a"
+                    aria-label="租户"
+                    class="w-32"
+                  />
+                </div>
+                <div class="space-y-1">
+                  <label class="block text-[11px] font-medium text-muted-foreground">请求号 / 链路号</label>
+                  <UiInput
+                    v-model="sampleFilterId"
+                    size="sm"
+                    mono
+                    placeholder="request_id / trace_id"
+                    aria-label="请求号或链路号"
+                    class="w-56"
+                  />
+                </div>
+                <UiButton variant="outline" size="sm" :disabled="sampleLoading" @click="loadSamples('search')">
+                  检索
+                </UiButton>
+              </div>
+
+              <div v-if="samples.length === 0" class="py-8 text-center text-xs text-muted-foreground">
+                暂无匹配样本
+              </div>
+
+              <div v-else class="overflow-x-auto">
+                <table class="w-full border-collapse whitespace-nowrap text-left font-mono text-xs">
+                  <thead>
+                    <tr class="border-b border-border text-[11px] text-muted-foreground">
+                      <th class="py-2 pr-3 font-medium">进程#序号</th>
+                      <th class="py-2 pr-3 font-medium">开始时间</th>
+                      <th class="py-2 pr-3 font-medium">接口</th>
+                      <th class="py-2 pr-3 font-medium">状态</th>
+                      <th class="py-2 pr-3 font-medium">总耗时</th>
+                      <th class="py-2 pr-3 font-medium">TTFB / 传输</th>
+                      <th class="py-2 pr-3 font-medium">请求 / 响应</th>
+                      <th class="py-2 pr-3 font-medium">请求号 / 链路号</th>
+                      <th class="py-2 font-medium">诊断</th>
+                    </tr>
+                  </thead>
+                  <tbody class="divide-y divide-border/70">
+                    <template v-for="s in samples" :key="`${s.worker}-${s.seq}`">
+                      <tr
+                        class="transition-colors hover:bg-accent-soft-hover"
+                        :class="s.response_body ? 'cursor-pointer' : ''"
+                        @click="toggleSampleBody(s)"
+                      >
+                        <td class="py-1.5 pr-3 text-muted-foreground tabular-nums">w{{ s.worker }}#{{ s.seq }}</td>
+                        <td class="py-1.5 pr-3 text-muted-foreground tabular-nums">{{ formatSampleTime(s.start_unix_ms) }}</td>
+                        <td class="py-1.5 pr-3 text-foreground">{{ s.product_name || s.product_id }}</td>
+                        <td class="py-1.5 pr-3">
+                          <span
+                            class="font-semibold"
+                            :class="s.success ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'"
+                          >
+                            {{ s.http_status ?? (s.success ? "成功" : "失败") }}
+                          </span>
+                        </td>
+                        <td class="py-1.5 pr-3 text-foreground tabular-nums">{{ formatLatencyUs(s.latency_us) }}</td>
+                        <td class="py-1.5 pr-3 text-muted-foreground tabular-nums">
+                          {{ formatLatencyUs(s.ttfb_us) }} / {{ formatLatencyUs(s.transfer_us) }}
+                          <span v-if="s.crypto_seal_us != null" class="ml-1 text-violet-600 dark:text-violet-400">
+                            (密 {{ formatLatencyUs((s.crypto_seal_us ?? 0) + (s.crypto_unseal_us ?? 0)) }})
+                          </span>
+                        </td>
+                        <td class="py-1.5 pr-3 text-muted-foreground tabular-nums">
+                          {{ formatBytes(s.request_bytes) }} / {{ formatBytes(s.response_bytes) }}
+                        </td>
+                        <td class="py-1.5 pr-3 text-[11px] leading-tight text-muted-foreground">
+                          <div class="select-all">{{ s.request_id || "-" }}</div>
+                          <div class="select-all">{{ s.trace_id || "-" }}</div>
+                        </td>
+                        <td class="max-w-sm truncate py-1.5 text-rose-600 dark:text-rose-400">
+                          <span v-if="s.response_body" class="mr-1 text-muted-foreground">
+                            {{ expandedSamples.has(sampleKey(s)) ? "▾" : "▸" }}
+                          </span>
+                          {{ s.error_class ? `[${s.error_class}] ` : "" }}{{ s.error ?? "" }}
+                        </td>
+                      </tr>
+                      <tr v-if="s.response_body && expandedSamples.has(sampleKey(s))">
+                        <td colspan="9" class="bg-muted/30 px-3 py-2">
+                          <pre class="max-h-60 overflow-auto whitespace-pre-wrap break-all text-[11px] text-foreground">{{ s.response_body }}</pre>
+                        </td>
+                      </tr>
+                    </template>
+                  </tbody>
+                </table>
+              </div>
+
+              <div v-if="sampleNextCursor" class="flex justify-center pt-1">
+                <UiButton variant="outline" size="xs" :disabled="sampleLoading" @click="loadSamples('more')">
+                  {{ sampleLoading ? "加载中…" : "加载更多" }}
+                </UiButton>
+              </div>
+            </div>
+
+            <!-- Tab 3: Loop Windows -->
+            <div v-else-if="activeDetailTab === 'windows'" class="overflow-x-auto p-4">
+              <div v-if="windows.length === 0" class="py-6 text-center text-xs text-muted-foreground">
+                无循环窗口记录
+              </div>
+              <table v-else class="w-full border-collapse text-left font-mono text-xs tabular-nums">
+                <thead>
+                  <tr class="border-b border-border text-[11px] text-muted-foreground">
+                    <th class="py-2 pr-4 font-medium">轮次</th>
+                    <th class="py-2 pr-4 font-medium">样本</th>
+                    <th class="py-2 pr-4 font-medium">成功</th>
+                    <th class="py-2 pr-4 font-medium">失败</th>
+                    <th class="py-2 pr-4 font-medium">P50</th>
+                    <th class="py-2 pr-4 font-medium">P95</th>
+                    <th class="py-2 font-medium">P99</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y divide-border/70">
+                  <tr v-for="w in windows" :key="w.window_index">
+                    <td class="py-1.5 pr-4 text-foreground">#{{ w.window_index }}</td>
+                    <td class="py-1.5 pr-4 text-foreground">{{ w.samples }}</td>
+                    <td class="py-1.5 pr-4 text-emerald-600 dark:text-emerald-400">{{ w.success }}</td>
+                    <td class="py-1.5 pr-4 text-rose-600 dark:text-rose-400">{{ w.failure }}</td>
+                    <td class="py-1.5 pr-4 text-foreground">{{ formatLatencyUs(w.p50_us) }}</td>
+                    <td class="py-1.5 pr-4 text-foreground">{{ formatLatencyUs(w.p95_us) }}</td>
+                    <td class="py-1.5 text-foreground">{{ formatLatencyUs(w.p99_us) }}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <!-- Tab 4: Timeline -->
+            <div v-else-if="activeDetailTab === 'timeline'" class="divide-y divide-border/70 p-4 text-xs">
+              <div v-if="formattedTimeline.length === 0" class="py-6 text-center text-xs text-muted-foreground">
+                暂无时间线事件
+              </div>
+              <div
+                v-for="ev in formattedTimeline"
+                :key="ev.id"
+                class="flex flex-wrap items-center justify-between gap-2 py-2"
+              >
+                <div class="min-w-0">
+                  <span class="mr-3 font-medium text-foreground">{{ ev.label }}</span>
+                  <span v-if="ev.detail" class="text-muted-foreground">{{ ev.detail }}</span>
+                </div>
+                <span class="font-mono text-muted-foreground tabular-nums">{{ ev.time }}</span>
+              </div>
+            </div>
+
+            <!-- Tab 5: Redacted Snapshot -->
+            <div v-else class="p-4">
+              <CodeMirrorEditor
+                :model-value="snapshotJson"
+                language="json"
+                readonly
+                min-height="200px"
+                max-height="440px"
+              />
+            </div>
+          </div>
+        </details>
       </template>
     </div>
   </div>
@@ -622,15 +804,18 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import {
   ArrowLeft,
+  CheckCircle2,
   Download,
   FileCode2,
   GitCompare,
   Play,
   RotateCcw,
   Square,
+  XCircle,
 } from "lucide-vue-next";
 import { api } from "../api/workspace";
 import type {
+  BreakdownGroup,
   ReportBreakdown,
   ReportSummary,
   RunCallbacksReport,
@@ -646,6 +831,7 @@ import type {
 import CodeMirrorEditor from "../components/common/CodeMirrorEditor.vue";
 import ReportCallbacksSection from "../components/report/ReportCallbacksSection.vue";
 import ReportChartsGrid from "../components/report/ReportChartsGrid.vue";
+import ReportCoreCharts from "../components/report/ReportCoreCharts.vue";
 import UiBadge from "../components/ui/UiBadge.vue";
 import UiButton from "../components/ui/UiButton.vue";
 import UiCard from "../components/ui/UiCard.vue";
@@ -655,7 +841,6 @@ import { downloadBlob } from "../helpers/download";
 import {
   formatBytes,
   formatLatencyUs,
-  formatRunMode,
   formatRunStatus,
   formatTimelineEvent,
   formatTimeMs,
@@ -703,12 +888,11 @@ const sampleFilterMinMs = ref("");
 const sampleFilterTenant = ref("");
 const sampleFilterId = ref("");
 const expandedSamples = ref(new Set<string>());
-
 const tuneQps = ref(20);
 const tuneConcurrency = ref(10);
 const activeDetailTab = ref<
-  "breakdown" | "samples" | "verdict" | "windows" | "timeline" | "snapshot"
->("breakdown");
+  "charts" | "samples" | "windows" | "timeline" | "snapshot"
+>("charts");
 
 let sse: EventSource | null = null;
 let pollTimer: number | null = null;
@@ -732,19 +916,68 @@ const isRunning = computed(() => isLiveStatus(run.value?.status));
 const canResume = computed(
   () => run.value?.status === "stopped" || run.value?.status === "interrupted",
 );
-const snapshotJson = computed(() => JSON.stringify(run.value?.snapshot ?? {}, null, 2));
+const snapshotJson = computed(() =>
+  JSON.stringify(run.value?.snapshot ?? {}, null, 2),
+);
 
-const shapeLabel = computed(() => {
-  const s = summary.value?.shape;
-  if (s === "single_http") return "单接口 HTTP";
-  if (s === "multi_http") return "多接口 HTTP";
-  if (s === "single_mazbri") return "单接口 Mazbri";
-  if (s === "multi_mazbri") return "多接口 Mazbri";
-  if (s === "mixed") return "混合协议";
-  return "";
+const gatewayBaseUrl = computed(() => {
+  const snap = run.value?.snapshot as
+    | { target?: { gateway_base_url?: string } }
+    | undefined;
+  return (
+    snap?.target?.gateway_base_url ||
+    breakdown.value?.targets?.[0]?.gateway_base_url ||
+    ""
+  );
 });
 
-const apdex = computed(() => summary.value?.apdex ?? breakdown.value?.apdex ?? null);
+const apdex = computed(
+  () => summary.value?.apdex ?? breakdown.value?.apdex ?? null,
+);
+
+const productRows = computed<BreakdownGroup[]>(
+  () => breakdown.value?.products ?? [],
+);
+
+const totalRow = computed<BreakdownGroup | null>(() => {
+  if (breakdown.value?.total) return breakdown.value.total;
+  const s = stats.value;
+  if (!s || s.samples === 0) return null;
+  const sm = summary.value;
+  return {
+    product_id: "TOTAL",
+    samples: s.samples,
+    success: s.success,
+    failure: s.failure,
+    expected: s.expected,
+    error_rate: s.samples > 0 ? s.failure / s.samples : 0,
+    qps: sm?.achieved_qps ?? null,
+    min_us: s.min_us ?? null,
+    avg_us: s.avg_us ?? null,
+    p50_us: s.p50_us ?? null,
+    p90_us: s.p90_us ?? null,
+    p95_us: s.p95_us ?? null,
+    p99_us: s.p99_us ?? null,
+    max_us: s.max_us ?? null,
+    total_request_bytes: sm?.total_request_bytes,
+    avg_request_bytes:
+      sm && s.samples > 0 ? Math.round(sm.total_request_bytes / s.samples) : null,
+    sent_bps: sm?.avg_request_bandwidth_bps ?? null,
+    total_bytes: sm?.total_response_bytes ?? s.bytes,
+    avg_bytes: sm?.avg_response_bytes ?? null,
+    recv_bps: sm?.avg_bandwidth_bps ?? null,
+  };
+});
+
+const realTenantRows = computed(() =>
+  (breakdown.value?.tenants ?? []).filter((t) => t.tenant && t.tenant !== "(none)"),
+);
+
+const statusEntries = computed(() =>
+  Object.entries(breakdown.value?.status_codes ?? {}),
+);
+
+const topErrors = computed(() => breakdown.value?.top_errors ?? []);
 
 const integrityWarnings = computed(() => {
   const out: string[] = [];
@@ -758,22 +991,19 @@ const integrityWarnings = computed(() => {
   return out;
 });
 
-const breakdownSections = computed(() => {
-  if (!breakdown.value) return [];
-  const secs = [{ title: "按接口 / 产品", label: "接口", rows: breakdown.value.products }];
-  const realTenants = breakdown.value.tenants.filter((t) => t.tenant !== "(none)");
-  if (realTenants.length > 0) {
-    secs.push({ title: "按租户", label: "租户", rows: realTenants });
-  }
-  return secs;
-});
-
 const slaRows = computed(() => {
   const v = run.value?.verdict;
   if (!v?.assert) return [];
   const failedSet = new Set((v.failed ?? []).map((f) => f.check));
   const a = v.actual;
-  const defs: { key: string; label: string; want: number | null | undefined; got: number | null | undefined; op: string; unit: string }[] = [
+  const defs: {
+    key: string;
+    label: string;
+    want: number | null | undefined;
+    got: number | null | undefined;
+    op: string;
+    unit: string;
+  }[] = [
     { key: "p50_ms", label: "P50 延迟", want: v.assert.p50_ms, got: a?.p50_ms, op: "≤", unit: " ms" },
     { key: "p95_ms", label: "P95 延迟", want: v.assert.p95_ms, got: a?.p95_ms, op: "≤", unit: " ms" },
     { key: "p99_ms", label: "P99 延迟", want: v.assert.p99_ms, got: a?.p99_ms, op: "≤", unit: " ms" },
@@ -847,66 +1077,118 @@ const slaRows = computed(() => {
 const formattedTimeline = computed(() =>
   timeline.value.map((ev) => {
     const formatted = formatTimelineEvent(ev.event, ev.payload);
-    return { id: ev.id, label: formatted.label, detail: formatted.detail, time: formatTimeMs(ev.ts) };
+    return {
+      id: ev.id,
+      label: formatted.label,
+      detail: formatted.detail,
+      time: formatTimeMs(ev.ts),
+    };
   }),
 );
 
 const detailTabs = computed(() => [
-  { id: "breakdown" as const, label: "分项统计", count: breakdown.value?.products.length ?? 0 },
+  { id: "charts" as const, label: "全量图表与协议拆解", count: 0 },
   { id: "samples" as const, label: "样本明细", count: samples.value.length },
-  { id: "verdict" as const, label: "SLA 判定", count: slaRows.value.length },
   { id: "windows" as const, label: "循环窗口", count: windows.value.length },
   { id: "timeline" as const, label: "事件时间线", count: timeline.value.length },
   { id: "snapshot" as const, label: "执行快照", count: 0 },
 ]);
 
-const metricCards = computed(() => {
+const kpiCards = computed(() => {
   const s = stats.value;
   const sm = summary.value;
   const total = s?.samples ?? 0;
   const ok = s?.success ?? 0;
   const fail = s?.failure ?? 0;
   const okRate = sm?.success_rate ?? (total > 0 ? ok / total : null);
-  const errRate = sm?.error_rate ?? (total > 0 ? fail / total : null);
   const avgQps = sm?.achieved_qps ?? run.value?.verdict?.actual?.achieved_qps ?? null;
-  const peakQps = sm?.peak_qps ?? (lastSeries.value.length ? Math.max(...lastSeries.value.map((p) => p.samples || 0)) : null);
-  const ratioSub = sm?.qps_ratio != null ? `达成率 ${(sm.qps_ratio * 100).toFixed(1)}%` : undefined;
+  const peakQps =
+    sm?.peak_qps ??
+    (lastSeries.value.length
+      ? Math.max(...lastSeries.value.map((p) => p.samples || 0))
+      : null);
+  const reqBytes = sm?.total_request_bytes ?? 0;
+  const respBytes = sm?.total_response_bytes ?? s?.bytes ?? 0;
+  const sentRate =
+    sm?.avg_request_bandwidth_bps != null
+      ? `${formatBytes(sm.avg_request_bandwidth_bps)}/s`
+      : "-";
+  const recvRate =
+    sm?.avg_bandwidth_bps != null
+      ? `${formatBytes(sm.avg_bandwidth_bps)}/s`
+      : "-";
+
+  const fifthCard = callbacksReport.value
+    ? (() => {
+        const rec = callbacksReport.value.reconciliation;
+        const sec = callbacksReport.value.security;
+        const inv =
+          sec.sig_invalid + sec.missing_headers + sec.timestamp_expired;
+        const rate = rec.delivery_rate;
+        return {
+          label: "异步回调送达",
+          value:
+            rate != null
+              ? `${rec.unique_acked}/${rec.expected_events} (${(rate * 100).toFixed(1)}%)`
+              : "-",
+          sub: `验签失败 ${inv} · P99 ${formatLatencyUs(callbacksReport.value.latency.delivery_lag_us.p99_us)}`,
+          colorClass:
+            rate != null && rate >= 0.999 && inv === 0
+              ? "text-emerald-600 dark:text-emerald-400"
+              : "text-rose-600 dark:text-rose-400",
+        };
+      })()
+    : (() => {
+        const vr = run.value?.verdict?.result;
+        return {
+          label: "验收结论",
+          value:
+            vr && vr !== "none"
+              ? `SLA ${formatVerdictResult(vr)}`
+              : formatRunStatus(run.value?.status),
+          sub: `峰值并发 ${sm?.peak_in_flight ?? s?.peak_in_flight ?? 0} · ${run.value?.processes ?? 1} 进程`,
+          colorClass:
+            vr === "pass"
+              ? "text-emerald-600 dark:text-emerald-400"
+              : vr === "fail"
+                ? "text-rose-600 dark:text-rose-400"
+                : "text-foreground",
+        };
+      })();
+
   return [
-    { label: "样本总数", value: total, sub: `成功 ${ok} · 失败 ${fail}` },
     {
-      label: "平均 QPS",
-      value: avgQps != null ? `${avgQps.toFixed(1)}` : "-",
-      sub: ratioSub ?? (peakQps != null ? `峰值 ${peakQps} req/s` : undefined),
+      label: "请求总数 / 成功率",
+      value: `${total.toLocaleString()} · ${okRate != null ? `${(okRate * 100).toFixed(2)}%` : "-"}`,
+      sub: `成功 ${ok.toLocaleString()} · 失败 ${fail}`,
+      colorClass:
+        fail > 0
+          ? "text-rose-600 dark:text-rose-400"
+          : "text-emerald-600 dark:text-emerald-400",
     },
     {
-      label: "峰值 QPS",
-      value: peakQps != null ? `${peakQps}` : "-",
-      sub: `峰值并发 ${sm?.peak_in_flight ?? s?.peak_in_flight ?? 0}`,
+      label: "实际吞吐 (QPS)",
+      value: avgQps != null ? `${avgQps.toFixed(1)} req/s` : "-",
+      sub: `${sm?.qps_ratio != null ? `达成 ${(sm.qps_ratio * 100).toFixed(1)}% · ` : ""}峰值 ${peakQps ?? "-"}`,
     },
     {
-      label: "成功率",
-      value: okRate != null ? `${(okRate * 100).toFixed(2)}%` : "-",
-      sub: `错误率 ${errRate != null ? `${(errRate * 100).toFixed(2)}%` : "-"}`,
-      colorClass: fail > 0 ? "text-rose-600 dark:text-rose-400" : "text-emerald-600 dark:text-emerald-400",
+      label: "响应耗时 (Avg / P95 / P99)",
+      value: `${formatLatencyUs(s?.avg_us)} / ${formatLatencyUs(s?.p95_us)} / ${formatLatencyUs(s?.p99_us)}`,
+      sub: `Min ${formatLatencyUs(s?.min_us)} · P50 ${formatLatencyUs(s?.p50_us)} · Max ${formatLatencyUs(s?.max_us)}`,
     },
     {
-      label: "Apdex",
-      value: apdex.value?.score != null ? apdex.value.score.toFixed(3) : "-",
-      sub: apdex.value ? `T=${apdex.value.satisfied_ms}ms` : undefined,
+      label: "报文流量 (发送 / 接收)",
+      value: `${formatBytes(reqBytes)} / ${formatBytes(respBytes)}`,
+      sub: `上行 ${sentRate} · 下行 ${recvRate}`,
     },
-    {
-      label: "平均带宽",
-      value: sm?.avg_bandwidth_bps != null ? `${formatBytes(sm.avg_bandwidth_bps)}/s` : formatBytes(s?.bytes),
-      sub: `累计 ${formatBytes(sm?.total_response_bytes ?? s?.bytes)}`,
-    },
-    { label: "平均延迟", value: formatLatencyUs(s?.avg_us), sub: `标准差 ${formatLatencyUs(s?.stdev_us)}` },
-    { label: "P50 延迟", value: formatLatencyUs(s?.p50_us), sub: `P75 ${formatLatencyUs(s?.p75_us)}` },
-    { label: "P90 延迟", value: formatLatencyUs(s?.p90_us), sub: undefined },
-    { label: "P95 延迟", value: formatLatencyUs(s?.p95_us), sub: undefined },
-    { label: "P99 延迟", value: formatLatencyUs(s?.p99_us), sub: `P99.9 ${formatLatencyUs(s?.p999_us)}` },
-    { label: "最大延迟", value: formatLatencyUs(s?.max_us), sub: `最小 ${formatLatencyUs(s?.min_us)}` },
+    fifthCard,
   ];
 });
+
+function formatRate(bps?: number | null): string {
+  if (bps == null) return "-";
+  return `${formatBytes(bps)}/s`;
+}
 
 function formatDurationMs(ms: number): string {
   const secs = ms / 1000;
@@ -1051,8 +1333,13 @@ function applyStatsTick(raw: string): void {
   }
   if (payload.id && payload.id !== id.value) return;
   if (stats.value) stats.value = { ...stats.value, ...payload };
-  const statusChanged = Boolean(payload.status && run.value && payload.status !== run.value.status);
-  if (statusChanged || Date.now() - lastFullRefreshAt >= FULL_REFRESH_INTERVAL_MS) {
+  const statusChanged = Boolean(
+    payload.status && run.value && payload.status !== run.value.status,
+  );
+  if (
+    statusChanged ||
+    Date.now() - lastFullRefreshAt >= FULL_REFRESH_INTERVAL_MS
+  ) {
     void refreshAll().catch(() => {});
   }
 }
@@ -1060,7 +1347,10 @@ function applyStatsTick(raw: string): void {
 function readSampleFilters(): SampleFilters {
   const minMs = Number(sampleFilterMinMs.value);
   return {
-    success: sampleFilterSuccess.value === "all" ? undefined : sampleFilterSuccess.value === "true",
+    success:
+      sampleFilterSuccess.value === "all"
+        ? undefined
+        : sampleFilterSuccess.value === "true",
     error_class: sampleFilterErrClass.value || undefined,
     tenant: sampleFilterTenant.value.trim() || undefined,
     ...idFilter(sampleFilterId.value.trim()),
@@ -1215,7 +1505,10 @@ async function applyTrafficPatch(): Promise<void> {
   if (actionBusy.value) return;
   actionBusy.value = "tune";
   try {
-    await api.patchTraffic(id.value, { qps: tuneQps.value, concurrency: tuneConcurrency.value });
+    await api.patchTraffic(id.value, {
+      qps: tuneQps.value,
+      concurrency: tuneConcurrency.value,
+    });
     toast.success("流量参数已下发");
     await refreshAll().catch(() => {});
   } finally {

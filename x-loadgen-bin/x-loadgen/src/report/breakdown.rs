@@ -141,8 +141,14 @@ struct Group {
     success: u64,
     failure: u64,
     expected: u64,
+    total_request_bytes: u64,
+    request_bytes_count: u64,
+    min_request_bytes: Option<u64>,
+    max_request_bytes: Option<u64>,
     total_bytes: u64,
     bytes_count: u64,
+    min_bytes: Option<u64>,
+    max_bytes: Option<u64>,
     hist: Histogram<u64>,
 }
 
@@ -155,8 +161,14 @@ impl Group {
             success: 0,
             failure: 0,
             expected: 0,
+            total_request_bytes: 0,
+            request_bytes_count: 0,
+            min_request_bytes: None,
+            max_request_bytes: None,
             total_bytes: 0,
             bytes_count: 0,
+            min_bytes: None,
+            max_bytes: None,
             hist: new_latency_histogram(60_000_000)?,
         })
     }
@@ -170,12 +182,20 @@ impl Group {
         } else {
             self.failure += 1;
         }
+        if let Some(rb) = row.request_bytes.and_then(|v| u64::try_from(v.max(0)).ok()) {
+            self.total_request_bytes = self.total_request_bytes.saturating_add(rb);
+            self.request_bytes_count += 1;
+            self.min_request_bytes = Some(self.min_request_bytes.map_or(rb, |m| m.min(rb)));
+            self.max_request_bytes = Some(self.max_request_bytes.map_or(rb, |m| m.max(rb)));
+        }
         if let Some(b) = row
             .response_bytes
             .and_then(|v| u64::try_from(v.max(0)).ok())
         {
             self.total_bytes = self.total_bytes.saturating_add(b);
             self.bytes_count += 1;
+            self.min_bytes = Some(self.min_bytes.map_or(b, |m| m.min(b)));
+            self.max_bytes = Some(self.max_bytes.map_or(b, |m| m.max(b)));
         }
         if let Ok(us) = u64::try_from(row.latency_us)
             && us > 0
@@ -206,7 +226,15 @@ impl Group {
         let qps = elapsed_secs
             .filter(|&s| s > 0.0)
             .map(|s| round2(u64_to_f64(self.samples) / s));
+        let avg_request_bytes = (self.request_bytes_count > 0)
+            .then(|| self.total_request_bytes / self.request_bytes_count);
         let avg_bytes = (self.bytes_count > 0).then(|| self.total_bytes / self.bytes_count);
+        let sent_bps = elapsed_secs
+            .filter(|&s| s > 0.0)
+            .map(|s| round2(u64_to_f64(self.total_request_bytes) / s));
+        let recv_bps = elapsed_secs
+            .filter(|&s| s > 0.0)
+            .map(|s| round2(u64_to_f64(self.total_bytes) / s));
         let mut out = json!({
             "protocol": self.protocol,
             "method": self.method,
@@ -227,12 +255,113 @@ impl Group {
             "p99_us": stats.p99_us,
             "p999_us": stats.p999_us,
             "max_us": stats.max_us,
+            "total_request_bytes": self.total_request_bytes,
+            "avg_request_bytes": avg_request_bytes,
+            "min_request_bytes": self.min_request_bytes,
+            "max_request_bytes": self.max_request_bytes,
+            "sent_bps": sent_bps,
             "total_bytes": self.total_bytes,
             "avg_bytes": avg_bytes,
+            "min_bytes": self.min_bytes,
+            "max_bytes": self.max_bytes,
+            "recv_bps": recv_bps,
         });
         out[key_name] = Value::String(key.to_string());
         out
     }
+}
+
+struct TargetMeta {
+    name: String,
+    method: String,
+    endpoint: String,
+    weight: u64,
+}
+
+fn extract_target_metas(snapshot: &Value) -> (Vec<Value>, HashMap<String, TargetMeta>) {
+    let mut list = Vec::new();
+    let mut lookup: HashMap<String, TargetMeta> = HashMap::new();
+    let gw = snapshot
+        .pointer("/target/gateway_base_url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(reqs) = snapshot
+        .pointer("/target/requests")
+        .and_then(Value::as_array)
+    else {
+        return (list, lookup);
+    };
+    for req in reqs {
+        let name = req
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let protocol = req
+            .get("protocol")
+            .and_then(Value::as_str)
+            .unwrap_or("http")
+            .trim()
+            .to_string();
+        let method = req
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or("GET")
+            .trim()
+            .to_uppercase();
+        let endpoint = req
+            .get("endpoint")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let product_id = req
+            .pointer("/mazbri/product_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let weight = req.get("weight").and_then(Value::as_u64).unwrap_or(1);
+        let req_gw = req
+            .pointer("/mazbri/gateway_base_url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(gw);
+        list.push(json!({
+            "name": name,
+            "protocol": protocol,
+            "method": method,
+            "endpoint": endpoint,
+            "gateway_base_url": req_gw,
+            "product_id": product_id,
+            "weight": weight,
+        }));
+        let make_meta = || TargetMeta {
+            name: name.clone(),
+            method: method.clone(),
+            endpoint: endpoint.clone(),
+            weight,
+        };
+        if let Some(pid) = product_id.as_deref() {
+            lookup.entry(pid.to_string()).or_insert_with(make_meta);
+        }
+        if !name.is_empty() {
+            lookup
+                .entry(format!("{method} {name}"))
+                .or_insert_with(make_meta);
+            lookup.entry(name.clone()).or_insert_with(make_meta);
+        }
+        if !endpoint.is_empty() {
+            lookup
+                .entry(format!("{method} {endpoint}"))
+                .or_insert_with(make_meta);
+            lookup.entry(endpoint.clone()).or_insert_with(make_meta);
+        }
+    }
+    (list, lookup)
 }
 
 struct SecAcc {
@@ -759,13 +888,67 @@ pub fn build_breakdown(
         );
     }
 
+    let (targets_meta, target_lookup) = extract_target_metas(ctx.snapshot_redacted);
+    let mut overall_group = Group::new(
+        protocols_seen
+            .iter()
+            .next()
+            .cloned()
+            .unwrap_or_else(|| "http".to_string()),
+        None,
+    )?;
+    for g in products.values() {
+        overall_group.samples = overall_group.samples.saturating_add(g.samples);
+        overall_group.success = overall_group.success.saturating_add(g.success);
+        overall_group.failure = overall_group.failure.saturating_add(g.failure);
+        overall_group.expected = overall_group.expected.saturating_add(g.expected);
+        overall_group.total_request_bytes = overall_group
+            .total_request_bytes
+            .saturating_add(g.total_request_bytes);
+        overall_group.request_bytes_count = overall_group
+            .request_bytes_count
+            .saturating_add(g.request_bytes_count);
+        if let Some(v) = g.min_request_bytes {
+            overall_group.min_request_bytes =
+                Some(overall_group.min_request_bytes.map_or(v, |m| m.min(v)));
+        }
+        if let Some(v) = g.max_request_bytes {
+            overall_group.max_request_bytes =
+                Some(overall_group.max_request_bytes.map_or(v, |m| m.max(v)));
+        }
+        overall_group.total_bytes = overall_group.total_bytes.saturating_add(g.total_bytes);
+        overall_group.bytes_count = overall_group.bytes_count.saturating_add(g.bytes_count);
+        if let Some(v) = g.min_bytes {
+            overall_group.min_bytes = Some(overall_group.min_bytes.map_or(v, |m| m.min(v)));
+        }
+        if let Some(v) = g.max_bytes {
+            overall_group.max_bytes = Some(overall_group.max_bytes.map_or(v, |m| m.max(v)));
+        }
+        let _ = overall_group.hist.add(&g.hist);
+    }
+
+    let products_json: Vec<Value> = products
+        .iter()
+        .map(|(k, g)| {
+            let mut row = g.to_json("product_id", k, total, ctx.effective_elapsed_secs);
+            if let Some(meta) = target_lookup.get(k) {
+                row["endpoint_name"] = Value::String(meta.name.clone());
+                row["endpoint_path"] = Value::String(meta.endpoint.clone());
+                row["weight"] = Value::Number(meta.weight.into());
+                if row["method"].is_null() {
+                    row["method"] = Value::String(meta.method.clone());
+                }
+            }
+            row
+        })
+        .collect();
+
     let breakdown_json = json!({
         "basis": "recorded_samples",
         "samples": total,
-        "products": products
-            .iter()
-            .map(|(k, g)| g.to_json("product_id", k, total, ctx.effective_elapsed_secs))
-            .collect::<Vec<_>>(),
+        "targets": targets_meta,
+        "total": overall_group.to_json("product_id", "TOTAL", total, ctx.effective_elapsed_secs),
+        "products": products_json,
         "tenants": tenants
             .iter()
             .map(|(k, g)| g.to_json("tenant", k, total, ctx.effective_elapsed_secs))

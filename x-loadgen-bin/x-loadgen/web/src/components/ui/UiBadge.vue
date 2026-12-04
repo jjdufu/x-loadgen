@@ -9,20 +9,20 @@ import { cva, type VariantProps } from "class-variance-authority";
 import { cn } from "../../lib/utils";
 
 const badgeVariants = cva(
-  "inline-flex items-center gap-1 whitespace-nowrap rounded-md border px-2 py-0.5 text-xs font-medium transition-colors",
+  "inline-flex items-center gap-1 whitespace-nowrap rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors",
   {
     variants: {
       variant: {
         default: "border-transparent bg-primary text-primary-foreground",
         secondary: "border-transparent bg-secondary text-secondary-foreground",
-        outline: "border-border bg-transparent text-foreground",
-        muted: "border-border/70 bg-muted/60 text-muted-foreground",
+        outline: "border-border/80 bg-transparent text-foreground",
+        muted: "border-border/60 bg-muted/70 text-muted-foreground",
         success:
-          "border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400",
+          "border-[var(--status-ok-border)] bg-[var(--status-ok-bg)] text-[var(--status-ok-fg)]",
         warning:
-          "border-amber-500/25 bg-amber-500/10 text-amber-700 dark:text-amber-400",
+          "border-[var(--status-warn-border)] bg-[var(--status-warn-bg)] text-[var(--status-warn-fg)]",
         destructive:
-          "border-rose-500/25 bg-rose-500/10 text-rose-700 dark:text-rose-400",
+          "border-[var(--status-err-border)] bg-[var(--status-err-bg)] text-[var(--status-err-fg)]",
       },
     },
     defaultVariants: {

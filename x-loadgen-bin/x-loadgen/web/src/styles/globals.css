@@ -8,84 +8,112 @@
 
 @layer base {
   :root {
+    /* Mazbri-aligned crisp matte optical surface tokens (light) */
     --background: 0 0% 100%;
-    --foreground: 240 10% 3.9%;
-    --surface: 240 4.8% 97.5%;
+    --foreground: 222 47% 11%;
+    --surface: 216 33% 97%;
 
     --card: 0 0% 100%;
-    --card-foreground: 240 10% 3.9%;
+    --card-foreground: 222 47% 11%;
 
     --popover: 0 0% 100%;
-    --popover-foreground: 240 10% 3.9%;
+    --popover-foreground: 222 47% 11%;
 
-    --primary: 240 5.9% 10%;
-    --primary-foreground: 0 0% 98%;
-    --primary-hover: 240 5.5% 20%;
-    --primary-active: 240 5.5% 26%;
+    --primary: 221 83% 53%;
+    --primary-foreground: 0 0% 100%;
+    --primary-hover: 224 76% 48%;
+    --primary-active: 224 76% 42%;
 
-    --secondary: 240 4.8% 95.9%;
-    --secondary-foreground: 240 5.9% 10%;
+    --secondary: 214 32% 95%;
+    --secondary-foreground: 222 47% 11%;
 
-    --muted: 240 4.8% 95.9%;
-    --muted-foreground: 240 3.8% 42%;
+    --muted: 214 32% 95%;
+    --muted-foreground: 215 19% 35%;
 
-    --accent: 240 4.8% 93.5%;
-    --accent-foreground: 240 5.9% 10%;
+    --accent: 214 32% 93%;
+    --accent-foreground: 222 47% 11%;
 
-    --hover-bg: 240 5.5% 91.5%;
-    --active-bg: 240 5.5% 87.5%;
-    --border-hover: 240 5.5% 71%;
-    --accent-hover: 240 5.5% 88.5%;
-    --accent-soft-hover: 240 5.5% 92.5%;
+    --hover-bg: 215 32% 93%;
+    --active-bg: 214 32% 89%;
+    --border-hover: 215 20% 65%;
+    --accent-hover: 214 32% 90%;
+    --accent-soft-hover: 217 91% 97%;
 
-    --destructive: 0 72.2% 50.6%;
-    --destructive-foreground: 0 0% 98%;
+    --destructive: 0 72% 51%;
+    --destructive-foreground: 0 0% 100%;
 
-    --border: 240 5.9% 89%;
-    --input: 240 5.9% 88%;
-    --ring: 240 10% 3.9%;
+    --border: 214 28% 88%;
+    --input: 214 25% 78%;
+    --ring: 221 83% 53%;
 
-    --radius: 0.5rem;
+    --card-shadow: 0 1px 2px rgba(15, 23, 42, 0.045);
+    --table-thead-bg: #f1f5f9;
+    --row-hover: rgba(37, 99, 235, 0.038);
+    --status-ok-bg: rgba(16, 185, 129, 0.11);
+    --status-ok-border: rgba(5, 150, 105, 0.28);
+    --status-ok-fg: #047857;
+    --status-warn-bg: rgba(245, 158, 11, 0.13);
+    --status-warn-border: rgba(217, 119, 6, 0.3);
+    --status-warn-fg: #b45309;
+    --status-err-bg: rgba(239, 68, 68, 0.11);
+    --status-err-border: rgba(220, 38, 38, 0.28);
+    --status-err-fg: #b91c1c;
+
+    --radius: 0.625rem;
     color-scheme: light;
   }
 
   .dark {
-    --background: 240 10% 3.9%;
-    --foreground: 0 0% 98%;
-    --surface: 240 7% 5.5%;
+    /* Mazbri-aligned refined neutral graphite surface tokens (dark) */
+    --background: 223 17% 8%;
+    --foreground: 218 27% 94%;
+    --surface: 223 17% 8%;
 
-    --card: 240 6% 5.8%;
-    --card-foreground: 0 0% 98%;
+    --card: 222 18% 11%;
+    --card-foreground: 218 27% 94%;
 
-    --popover: 240 6% 6.5%;
-    --popover-foreground: 0 0% 98%;
+    --popover: 222 18% 13%;
+    --popover-foreground: 218 27% 94%;
 
-    --primary: 240 5% 84%;
-    --primary-foreground: 240 10% 6%;
-    --primary-hover: 240 5% 91%;
-    --primary-active: 240 5% 78%;
+    --primary: 220 67% 54%;
+    --primary-foreground: 0 0% 100%;
+    --primary-hover: 220 75% 60%;
+    --primary-active: 220 65% 48%;
 
-    --secondary: 240 3.7% 14.5%;
-    --secondary-foreground: 0 0% 98%;
+    --secondary: 222 17% 15%;
+    --secondary-foreground: 218 27% 94%;
 
-    --muted: 240 3.7% 13%;
-    --muted-foreground: 240 5% 65%;
+    --muted: 222 17% 15%;
+    --muted-foreground: 217 11% 62%;
 
-    --accent: 240 4.5% 17.5%;
-    --accent-foreground: 0 0% 98%;
+    --accent: 222 16% 18%;
+    --accent-foreground: 218 27% 94%;
 
-    --hover-bg: 240 5% 15.5%;
-    --active-bg: 240 5.5% 21%;
-    --border-hover: 240 6% 34%;
-    --accent-hover: 240 5.5% 23.5%;
-    --accent-soft-hover: 240 5% 14.5%;
+    --hover-bg: 222 16% 17%;
+    --active-bg: 222 16% 22%;
+    --border-hover: 220 14% 32%;
+    --accent-hover: 222 16% 21%;
+    --accent-soft-hover: 222 16% 14%;
 
-    --destructive: 0 62.8% 54%;
-    --destructive-foreground: 0 0% 98%;
+    --destructive: 0 63% 54%;
+    --destructive-foreground: 0 0% 100%;
 
-    --border: 240 3.7% 16.5%;
-    --input: 240 3.7% 18.5%;
-    --ring: 240 4.9% 83.9%;
+    --border: 220 14% 18%;
+    --input: 220 14% 24%;
+    --ring: 218 88% 72%;
+
+    --card-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
+    --table-thead-bg: #1c2029;
+    --row-hover: rgba(255, 255, 255, 0.035);
+    --status-ok-bg: rgba(34, 197, 94, 0.12);
+    --status-ok-border: rgba(74, 222, 128, 0.24);
+    --status-ok-fg: #6ee7a8;
+    --status-warn-bg: rgba(234, 179, 8, 0.12);
+    --status-warn-border: rgba(250, 204, 21, 0.26);
+    --status-warn-fg: #eab84b;
+    --status-err-bg: rgba(239, 68, 68, 0.13);
+    --status-err-border: rgba(248, 113, 113, 0.26);
+    --status-err-fg: #f08a83;
     color-scheme: dark;
   }
 

@@ -576,6 +576,9 @@ export interface SampleFilters {
 /** One product / tenant row of the report breakdown. */
 export interface BreakdownGroup {
   product_id?: string;
+  endpoint_name?: string | null;
+  endpoint_path?: string | null;
+  weight?: number | null;
   tenant?: string;
   protocol?: string;
   method?: string | null;
@@ -596,8 +599,26 @@ export interface BreakdownGroup {
   p99_us: number | null;
   p999_us?: number | null;
   max_us: number | null;
+  total_request_bytes?: number;
+  avg_request_bytes?: number | null;
+  min_request_bytes?: number | null;
+  max_request_bytes?: number | null;
+  sent_bps?: number | null;
   total_bytes?: number;
   avg_bytes?: number | null;
+  min_bytes?: number | null;
+  max_bytes?: number | null;
+  recv_bps?: number | null;
+}
+
+export interface ReportTargetMeta {
+  name: string;
+  protocol: string;
+  method: string;
+  endpoint: string;
+  gateway_base_url?: string | null;
+  product_id?: string | null;
+  weight: number;
 }
 
 export interface BreakdownError {
@@ -685,6 +706,8 @@ export interface MazbriProtocolBreakdown {
 export interface ReportBreakdown {
   basis: string;
   samples: number;
+  targets?: ReportTargetMeta[];
+  total?: BreakdownGroup;
   products: BreakdownGroup[];
   tenants: BreakdownGroup[];
   status_codes: Record<string, number>;
