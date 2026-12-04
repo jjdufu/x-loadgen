@@ -1,9 +1,5 @@
 import { ref } from "vue";
-import {
-  AUTO_FOCUS_GESTURE_WINDOW_MS,
-  DEFERRED_FOCUS_DELAY_MS,
-  shouldAllowProgrammaticFocus,
-} from "./activityPolicy";
+import { shouldAllowProgrammaticFocus } from "./activityPolicy";
 
 export const isPageVisible = ref<boolean>(
   typeof document === "undefined" ? true : document.visibilityState === "visible",
@@ -14,9 +10,7 @@ export const isWindowFocused = ref<boolean>(
 );
 
 let listenersAttached = false;
-let lastGestureAt = 0;
-let blurredSinceGesture = false;
-let pendingFocusToken = 0;
+let focusPatched = false;
 
 function readDocumentState(): {
   documentHidden: boolean;
@@ -39,24 +33,38 @@ function syncActivityState(): void {
   isPageVisible.value =
     !snapshot.documentHidden && snapshot.visibilityState === "visible";
   isWindowFocused.value = isPageVisible.value && snapshot.hasFocus;
-  if (!isWindowFocused.value) {
-    blurredSinceGesture = true;
-    pendingFocusToken += 1;
+}
+
+function installBackgroundFocusGuard(): void {
+  if (focusPatched || typeof HTMLElement === "undefined") return;
+  focusPatched = true;
+
+  const origHtmlFocus = HTMLElement.prototype.focus;
+  HTMLElement.prototype.focus = function guardedHtmlFocus(
+    options?: FocusOptions,
+  ): void {
+    if (!canProgrammaticallyFocus()) return;
+    origHtmlFocus.call(this, options);
+  };
+
+  if (
+    typeof SVGElement !== "undefined" &&
+    typeof SVGElement.prototype.focus === "function"
+  ) {
+    const origSvgFocus = SVGElement.prototype.focus;
+    SVGElement.prototype.focus = function guardedSvgFocus(
+      options?: FocusOptions,
+    ): void {
+      if (!canProgrammaticallyFocus()) return;
+      origSvgFocus.call(this, options);
+    };
   }
 }
 
-function markUserGesture(): void {
-  lastGestureAt = Date.now();
-  blurredSinceGesture = false;
-  syncActivityState();
-}
-
-function gestureHandler(): void {
-  markUserGesture();
-}
-
 export function initActivityMonitor(): void {
-  if (listenersAttached || typeof window === "undefined") return;
+  if (typeof window === "undefined") return;
+  installBackgroundFocusGuard();
+  if (listenersAttached) return;
   listenersAttached = true;
   syncActivityState();
   document.addEventListener("visibilitychange", syncActivityState, {
@@ -66,15 +74,6 @@ export function initActivityMonitor(): void {
   window.addEventListener("blur", syncActivityState, { passive: true });
   window.addEventListener("pageshow", syncActivityState, { passive: true });
   window.addEventListener("pagehide", syncActivityState, { passive: true });
-  // Capture trusted user gestures so library auto-focus can be tied to them.
-  document.addEventListener("pointerdown", gestureHandler, {
-    capture: true,
-    passive: true,
-  });
-  document.addEventListener("keydown", gestureHandler, {
-    capture: true,
-    passive: true,
-  });
 }
 
 /**
@@ -93,49 +92,13 @@ export function canProgrammaticallyFocus(): boolean {
   });
 }
 
-function firstFocusable(root: EventTarget | null): HTMLElement | null {
-  if (!(root instanceof HTMLElement)) return null;
-  const selector =
-    'input:not([disabled]):not([type="hidden"]), textarea:not([disabled]), select:not([disabled]), button:not([disabled]), [tabindex]:not([tabindex="-1"])';
-  const candidate = root.querySelector<HTMLElement>(selector);
-  if (candidate) return candidate;
-  if (root.tabIndex >= 0 || root.getAttribute("tabindex") !== null) {
-    return root;
-  }
-  return root;
-}
-
-function allowLibraryAutoFocus(): boolean {
-  if (typeof document === "undefined") return false;
-  const snapshot = readDocumentState();
-  const gestureAgeMs = lastGestureAt === 0 ? null : Date.now() - lastGestureAt;
-  return shouldAllowProgrammaticFocus({
-    ...snapshot,
-    blurredSinceGesture,
-    gestureAgeMs,
-    maxGestureAgeMs: AUTO_FOCUS_GESTURE_WINDOW_MS,
-  });
-}
-
 /**
  * Handler for Reka UI `open-auto-focus` / `close-auto-focus`.
  *
- * Always cancels the library's synchronous `.focus()` (that call is what
- * pulls a background window across macOS Spaces). If the window is still
- * frontmost after a short delay and a recent user gesture is on record,
- * focus is restored inside the dialog/menu.
+ * Always cancels library auto-focus without scheduling a deferred `.focus()`,
+ * preventing overlays from stealing focus from active inputs or background
+ * windows across OS workspaces.
  */
 export function guardAutoFocusEvent(event: Event): void {
   event.preventDefault();
-  if (typeof window === "undefined") return;
-  const root = event.currentTarget ?? event.target;
-  const token = ++pendingFocusToken;
-  window.setTimeout(() => {
-    if (token !== pendingFocusToken) return;
-    if (!allowLibraryAutoFocus()) return;
-    const target = firstFocusable(root);
-    if (target && allowLibraryAutoFocus()) {
-      target.focus({ preventScroll: true });
-    }
-  }, DEFERRED_FOCUS_DELAY_MS);
 }

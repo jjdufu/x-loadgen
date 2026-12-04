@@ -13,7 +13,7 @@
     <div
       v-else-if="loadError"
       class="flex flex-col items-center justify-center gap-3 py-14 text-sm text-muted-foreground"
-      role="alert"
+      :role="isWindowFocused ? 'alert' : 'status'"
     >
       <span>环境加载失败：{{ loadError }}</span>
       <UiButton variant="outline" size="sm" @click="loadForm">重试</UiButton>
@@ -373,6 +373,7 @@
 
 <script setup lang="ts">
 import { computed, ref, useId, watch } from "vue";
+import { isWindowFocused } from "../../modules/activity";
 import { isAxiosError } from "axios";
 import { Loader2, Lock, Plus, Trash2, Unlock } from "lucide-vue-next";
 import { api } from "../../api/workspace";

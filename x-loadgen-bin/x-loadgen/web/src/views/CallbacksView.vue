@@ -420,7 +420,7 @@
             <label class="block text-xs font-medium text-muted-foreground">
               {{ editingId ? "签名密钥 (留空保持不变)" : "签名密钥 *" }}
             </label>
-            <UiInput v-model="form.secret_key" type="password" mono placeholder="whsec_..." />
+            <UiInput v-model="form.secret_key" type="password" secret mono placeholder="whsec_..." />
           </div>
         </div>
 

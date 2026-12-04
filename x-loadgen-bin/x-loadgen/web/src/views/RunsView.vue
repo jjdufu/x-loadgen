@@ -55,7 +55,7 @@
 
       <div
         v-if="loadError"
-        role="alert"
+        :role="isWindowFocused ? 'alert' : 'status'"
         class="flex items-center justify-between gap-3 rounded-lg border border-rose-300 bg-rose-50 px-4 py-2.5 text-xs text-rose-700 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-300"
       >
         <span class="min-w-0 break-words">加载失败：{{ loadError }}</span>
@@ -345,7 +345,7 @@ import {
   formatVerdictResult,
   runStatusBadgeVariant,
 } from "../helpers/format";
-import { isPageVisible } from "../modules/activity";
+import { isPageVisible, isWindowFocused } from "../modules/activity";
 import { askConfirm } from "../modules/confirm";
 import { toast } from "../modules/toast";
 import { isMobile } from "../modules/viewport";

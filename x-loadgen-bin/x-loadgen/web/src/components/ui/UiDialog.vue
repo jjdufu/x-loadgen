@@ -1,10 +1,15 @@
 <template>
-  <DialogRoot :open="open" @update:open="onOpenChange">
-    <DialogPortal>
-      <DialogOverlay
+  <Teleport to="body">
+    <div v-if="open" class="fixed inset-0 z-[900]">
+      <div
         class="fixed inset-0 z-[900] bg-black/65 backdrop-blur-[1.5px] transition-opacity"
+        aria-hidden="true"
+        @click="closeDialog"
       />
-      <DialogContent
+      <div
+        role="dialog"
+        aria-modal="true"
+        :aria-label="title"
         :class="
           cn(
             'fixed left-1/2 top-1/2 z-[910] flex max-h-[88vh] w-[calc(100vw-2rem)] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-xl border border-border bg-background text-foreground shadow-2xl focus:outline-none',
@@ -12,30 +17,29 @@
             props.class,
           )
         "
-        @open-auto-focus="guardAutoFocusEvent"
-        @close-auto-focus="guardAutoFocusEvent"
       >
         <div
           class="flex items-start justify-between gap-4 border-b border-border px-6 py-4 shrink-0"
         >
           <div class="min-w-0 space-y-1">
-            <DialogTitle class="text-base font-semibold tracking-tight text-foreground">
+            <h2 class="text-base font-semibold tracking-tight text-foreground">
               {{ title }}
-            </DialogTitle>
-            <DialogDescription
+            </h2>
+            <p
               v-if="description"
               class="text-xs text-muted-foreground leading-relaxed"
             >
               {{ description }}
-            </DialogDescription>
+            </p>
           </div>
-          <DialogClose
+          <button
             type="button"
             class="cursor-pointer rounded-md p-1.5 text-muted-foreground transition-colors duration-100 hover:bg-hover-bg hover:text-foreground active:scale-95 active:bg-active-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60"
             aria-label="关闭弹窗"
+            @click="closeDialog"
           >
             <X class="h-4 w-4" />
-          </DialogClose>
+          </button>
         </div>
 
         <div
@@ -51,25 +55,16 @@
         >
           <slot name="footer" />
         </div>
-      </DialogContent>
-    </DialogPortal>
-  </DialogRoot>
+      </div>
+    </div>
+  </Teleport>
 </template>
 
 <script setup lang="ts">
-import { computed } from "vue";
-import {
-  DialogClose,
-  DialogContent,
-  DialogDescription,
-  DialogOverlay,
-  DialogPortal,
-  DialogRoot,
-  DialogTitle,
-} from "reka-ui";
+import { computed, onBeforeUnmount, watch } from "vue";
 import { X } from "lucide-vue-next";
 import { cn } from "../../lib/utils";
-import { guardAutoFocusEvent } from "../../modules/activity";
+import { isWindowFocused } from "../../modules/activity";
 
 const props = withDefaults(
   defineProps<{
@@ -105,10 +100,35 @@ const maxWidthClass = computed(() => {
   return map[props.maxWidth] ?? "max-w-lg";
 });
 
-function onOpenChange(next: boolean): void {
-  emit("update:open", next);
-  if (!next) {
-    emit("close");
+function closeDialog(): void {
+  emit("update:open", false);
+  emit("close");
+}
+
+function onKeydown(event: KeyboardEvent): void {
+  if (!props.open || !isWindowFocused.value) return;
+  if (event.key === "Escape") {
+    event.preventDefault();
+    closeDialog();
   }
 }
+
+watch(
+  () => props.open,
+  (isOpen) => {
+    if (typeof window === "undefined") return;
+    if (isOpen) {
+      window.addEventListener("keydown", onKeydown);
+    } else {
+      window.removeEventListener("keydown", onKeydown);
+    }
+  },
+  { immediate: true },
+);
+
+onBeforeUnmount(() => {
+  if (typeof window !== "undefined") {
+    window.removeEventListener("keydown", onKeydown);
+  }
+});
 </script>

@@ -22,7 +22,7 @@
       </option>
     </UiSelect>
 
-    <PopoverRoot v-model:open="peekOpen">
+    <PopoverRoot v-model:open="peekOpen" :modal="false">
       <PopoverTrigger as-child>
         <UiButton
           variant="ghost"
