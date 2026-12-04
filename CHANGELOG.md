@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.8.3](https://github.com/jjdufu/x-loadgen/compare/v0.8.2...v0.8.3) (2026-12-04)
+
+### Features
+
+* **report:** 重构高密度产品压测报告、补齐报文与带宽统计并适配 mazbri 视觉风格 ([8994c23](https://github.com/jjdufu/x-loadgen/commit/8994c23f84684f1eac7a7bbf8ae9348633fb05e5))
+
 ## [0.8.2](https://github.com/jjdufu/x-loadgen/compare/v0.8.1...v0.8.2) (2026-12-04)
 
 ### Features
