@@ -583,6 +583,8 @@ pub struct CreateRunRequest {
     #[serde(default)]
     pub detail_retain_rows: Option<i64>,
     #[serde(default)]
+    pub callbacks: Option<super::callbacks::CallbackRunSpec>,
+    #[serde(default)]
     pub assert: Option<crate::run_assert::AssertSpec>,
 }
 
@@ -697,6 +699,13 @@ impl CreateRunRequest {
         }
         if let Some(v) = self.detail_retain_rows {
             config.detail_retain_rows = Some(v);
+        }
+        if let Some(cb) = self.callbacks.as_ref() {
+            config.callbacks = if cb.is_empty() {
+                None
+            } else {
+                Some(cb.clone())
+            };
         }
         Ok(())
     }

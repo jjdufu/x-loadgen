@@ -4,7 +4,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use axum::extract::{Request, State};
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::Response;
@@ -16,6 +16,11 @@ use tokio::sync::oneshot;
 use tracing::{info, warn};
 
 use super::auth::{login, logout, me, password};
+use super::callbacks::{
+    clear_callback_deliveries, create_callback_endpoint, delete_callback_endpoint,
+    get_callback_delivery, get_callback_endpoint, get_callback_endpoint_report, ingest_callback,
+    list_callback_deliveries, list_callback_endpoints, update_callback_endpoint,
+};
 use super::collections::{
     create_collection, create_request, delete_collection, delete_request, export_collections,
     get_collection, get_request, import_collections, list_collections, update_collection,
@@ -141,6 +146,32 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/runs/{id}/samples",
             get(super::report::list_samples),
         )
+        .route(
+            "/api/v1/callbacks/endpoints",
+            get(list_callback_endpoints).post(create_callback_endpoint),
+        )
+        .route(
+            "/api/v1/callbacks/endpoints/{id}",
+            get(get_callback_endpoint)
+                .put(update_callback_endpoint)
+                .delete(delete_callback_endpoint),
+        )
+        .route(
+            "/api/v1/callbacks/endpoints/{id}/deliveries",
+            get(list_callback_deliveries).delete(clear_callback_deliveries),
+        )
+        .route(
+            "/api/v1/callbacks/endpoints/{id}/report",
+            get(get_callback_endpoint_report),
+        )
+        .route(
+            "/api/v1/callbacks/deliveries/{id}",
+            get(get_callback_delivery),
+        )
+        .route(
+            "/api/v1/callbacks/ingest/{slug}",
+            post(ingest_callback).layer(DefaultBodyLimit::max(2 * 1024 * 1024)),
+        )
         .fallback(super::static_files::static_handler)
         .layer(middleware::from_fn_with_state(
             guard_state,
@@ -167,10 +198,17 @@ async fn origin_and_host_guard(
         ));
     }
 
-    if matches!(
-        *request.method(),
-        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
-    ) {
+    let is_callback_ingest = request
+        .uri()
+        .path()
+        .starts_with("/api/v1/callbacks/ingest/");
+
+    if !is_callback_ingest
+        && matches!(
+            *request.method(),
+            Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+        )
+    {
         if let Some(fetch_site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok())
             && fetch_site.trim().eq_ignore_ascii_case("cross-site")
         {

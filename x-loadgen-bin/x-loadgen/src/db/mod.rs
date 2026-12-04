@@ -1,5 +1,6 @@
 //! Data directory, SQLite databases, Hoppscotch workspace stores, and the bounded detail writer.
 
+pub mod callbacks;
 pub mod collections;
 mod dump;
 pub mod environments;
@@ -31,7 +32,7 @@ use std::time::{SystemTime, SystemTimeError, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OpenFlags};
 
-use crate::db::schema::{CENTRAL_SCHEMA, WORKER_SCHEMA};
+use crate::db::schema::{CENTRAL_MIGRATION_V5_TO_V6, CENTRAL_SCHEMA, WORKER_SCHEMA};
 
 /// Open (or create) the central database, apply PRAGMAs, and create the schema.
 ///
@@ -167,9 +168,9 @@ pub fn unix_now_ms() -> Result<u64, SystemTimeError> {
     )
 }
 
-/// Create the schema on an empty file, accept the current version, and refuse
-/// anything else with instructions: there is no migration and no compatibility
-/// layer, an upgrade starts from an empty data directory.
+/// Create the schema on an empty file, accept the current version, apply
+/// supported lossless incremental upgrades (`central v5 -> v6`), and refuse
+/// unsupported versions with instructions.
 fn ensure_schema(
     conn: &Connection,
     kind: &str,
@@ -188,11 +189,41 @@ fn ensure_schema(
     if version == expected {
         return Ok(());
     }
+    if kind == "central" && version == 5 && expected == 6 {
+        migrate_central_v5_to_v6(conn).context("migrate central database schema v5 -> v6")?;
+        return Ok(());
+    }
     bail!(
         "{kind} database schema v{version} is not supported by this x-loadgen (needs v{expected}); \
-         there is no migration: stop x-loadgen, clear the data directory {data_dir}, start again \
+         stop x-loadgen, clear the data directory {data_dir}, start again \
          and set the admin password on first login"
     )
+}
+
+fn migrate_central_v5_to_v6(conn: &Connection) -> Result<()> {
+    let has_callbacks_col: bool = {
+        let mut stmt = conn.prepare("PRAGMA table_info(load_profiles)")?;
+        let cols: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        cols.iter().any(|c| c == "callbacks_json")
+    };
+    let tx = conn
+        .unchecked_transaction()
+        .context("begin v5 -> v6 migration transaction")?;
+    tx.execute_batch(CENTRAL_MIGRATION_V5_TO_V6)
+        .context("create callback tables")?;
+    if !has_callbacks_col {
+        tx.execute(
+            "ALTER TABLE load_profiles ADD COLUMN callbacks_json TEXT",
+            [],
+        )
+        .context("add callbacks_json to load_profiles")?;
+    }
+    tx.pragma_update(None, "user_version", 6)
+        .context("set central user_version=6")?;
+    tx.commit().context("commit v5 -> v6 migration")?;
+    Ok(())
 }
 
 fn user_version(conn: &Connection) -> Result<i32> {
@@ -311,7 +342,7 @@ mod tests {
         let err = open_central(&paths).expect_err("v2 central database is refused");
         let text = format!("{err:#}");
         assert!(text.contains("schema v2"), "{text}");
-        assert!(text.contains("needs v5"), "{text}");
+        assert!(text.contains("needs v6"), "{text}");
         assert!(text.contains("clear the data directory"), "{text}");
         assert!(text.contains(&dir.path.display().to_string()), "{text}");
 
@@ -323,6 +354,114 @@ mod tests {
         }
         let err = open_worker_connection(&paths, run_id, 0).expect_err("v1 worker refused");
         assert!(format!("{err:#}").contains("worker database schema v1"));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn v5_central_database_migrates_losslessly_to_v6() {
+        let dir = TempDir::new("migrate-v5-v6");
+        let paths = dir.paths();
+        paths.ensure().expect("data dir");
+        {
+            let v5 = Connection::open(paths.central_db()).expect("open v5");
+            v5.execute_batch(
+                "CREATE TABLE auth_state (
+                   id INTEGER PRIMARY KEY CHECK (id = 1),
+                   password_hash TEXT,
+                   must_change INTEGER NOT NULL DEFAULT 1,
+                   updated_at INTEGER NOT NULL
+                 );
+                 INSERT INTO auth_state (id, password_hash, must_change, updated_at)
+                   VALUES (1, 'argon2-hash-preserved', 0, 1700000000000);
+                 CREATE TABLE environments (
+                   id TEXT PRIMARY KEY,
+                   name TEXT NOT NULL UNIQUE,
+                   is_global INTEGER NOT NULL DEFAULT 0,
+                   gateway_base_url TEXT,
+                   variables_json TEXT NOT NULL DEFAULT '[]',
+                   http_auth_json TEXT NOT NULL DEFAULT '{}',
+                   tls_json TEXT NOT NULL DEFAULT '{}',
+                   note TEXT,
+                   created_at INTEGER NOT NULL,
+                   updated_at INTEGER NOT NULL
+                 );
+                 INSERT INTO environments (id, name, is_global, gateway_base_url, created_at, updated_at)
+                   VALUES ('env-keep', 'prod-lan', 0, 'http://192.168.50.50:8888', 1, 1);
+                 CREATE TABLE load_profiles (
+                   id TEXT PRIMARY KEY,
+                   name TEXT NOT NULL UNIQUE,
+                   model TEXT NOT NULL DEFAULT 'open_loop',
+                   qps INTEGER,
+                   concurrency INTEGER NOT NULL DEFAULT 10,
+                   requests INTEGER,
+                   duration_secs INTEGER,
+                   warmup_secs INTEGER NOT NULL DEFAULT 0,
+                   ramp_secs INTEGER NOT NULL DEFAULT 0,
+                   timeout_secs INTEGER NOT NULL DEFAULT 30,
+                   connect_timeout_secs INTEGER NOT NULL DEFAULT 5,
+                   token_refresh_skew_secs INTEGER NOT NULL DEFAULT 60,
+                   include_request_id INTEGER NOT NULL DEFAULT 1,
+                   trace_sampled INTEGER NOT NULL DEFAULT 0,
+                   processes INTEGER NOT NULL DEFAULT 1,
+                   qps_mode TEXT NOT NULL DEFAULT 'total',
+                   requests_mode TEXT NOT NULL DEFAULT 'total',
+                   loop_enabled INTEGER NOT NULL DEFAULT 0,
+                   rounds INTEGER,
+                   loop_interval_secs INTEGER NOT NULL DEFAULT 0,
+                   expected_reasons_json TEXT NOT NULL DEFAULT '[]',
+                   detail_retain_days INTEGER,
+                   detail_retain_rows INTEGER,
+                   assert_json TEXT,
+                   note TEXT,
+                   created_at INTEGER NOT NULL,
+                   updated_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE environment_tenants (
+                   id TEXT PRIMARY KEY,
+                   environment_id TEXT NOT NULL,
+                   name TEXT NOT NULL,
+                   weight INTEGER NOT NULL DEFAULT 1,
+                   api_key TEXT,
+                   encryption_mode TEXT NOT NULL DEFAULT 'none',
+                   tenant_id TEXT,
+                   tenant_key_base64 TEXT,
+                   suite TEXT,
+                   data_alg TEXT,
+                   mac_alg TEXT,
+                   require_signature INTEGER,
+                   allow_insecure INTEGER NOT NULL DEFAULT 0,
+                   created_at INTEGER NOT NULL,
+                   updated_at INTEGER NOT NULL
+                 );",
+            )
+            .expect("seed v5");
+            v5.pragma_update(None, "user_version", 5).expect("v5");
+        }
+        let conn = open_central(&paths).expect("migrate v5 -> v6");
+        let ver: i32 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .expect("ver");
+        assert_eq!(ver, 6);
+        let hash: String = conn
+            .query_row(
+                "SELECT password_hash FROM auth_state WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .expect("auth preserved");
+        assert_eq!(hash, "argon2-hash-preserved");
+        let env_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM environments WHERE id = 'env-keep'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("env preserved");
+        assert_eq!(env_count, 1);
+        let cb_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM callback_endpoints", [], |r| r.get(0))
+            .expect("callback_endpoints created");
+        assert_eq!(cb_count, 0);
     }
 
     fn fast_config() -> WriterConfig {

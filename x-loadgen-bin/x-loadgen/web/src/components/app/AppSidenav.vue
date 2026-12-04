@@ -74,7 +74,7 @@
 <script setup lang="ts">
 import { computed, watch } from "vue";
 import { useRoute } from "vue-router";
-import { Activity, BookOpen, Gauge, Globe, History, Settings } from "lucide-vue-next";
+import { Activity, BookOpen, Gauge, Globe, History, Settings, Webhook } from "lucide-vue-next";
 import { isCompact, isMobile, mobileNavOpen } from "../../modules/viewport";
 import { leftSidebarExpanded } from "../../stores/workspace";
 
@@ -113,6 +113,11 @@ const navItems = [
     name: "profiles",
     label: "负载预设",
     icon: Gauge,
+  },
+  {
+    name: "callbacks",
+    label: "回调",
+    icon: Webhook,
   },
   {
     name: "docs",

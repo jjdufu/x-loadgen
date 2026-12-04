@@ -30,6 +30,9 @@ pub fn apply_for_run(paths: &DataPaths, run: &RunRecord) -> Result<()> {
 /// are logged and skipped so one bad worker file does not stop the sweep.
 pub fn sweep(paths: &DataPaths) -> Result<()> {
     let conn = super::open_central(paths)?;
+    if let Err(err) = super::callbacks::sweep_retention(&conn) {
+        warn!(error = %err, "callback delivery retention failed");
+    }
     let runs = super::runs::list_runs(&conn, &[])?;
     drop(conn);
     for run in runs {

@@ -20,6 +20,7 @@ const SECRET_KEYS: &[&str] = &[
     "admin_passwd",
     "client_secret",
     "secret",
+    "secret_key",
     "authorization",
     "login_token",
     "session_token",

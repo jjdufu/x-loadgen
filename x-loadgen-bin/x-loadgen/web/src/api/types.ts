@@ -276,6 +276,16 @@ export interface AssertSpec {
   max_ms?: number | null;
   max_error_rate?: number | null;
   min_qps_ratio?: number | null;
+  min_callback_delivery_rate?: number | null;
+  max_callback_invalid_signatures?: number | null;
+  callback_p95_ms?: number | null;
+  callback_p99_ms?: number | null;
+}
+
+export interface CallbackRunSpec {
+  endpoint_ids: string[];
+  product_ids?: string[];
+  drain_timeout_secs?: number;
 }
 
 export interface LoadConfig {
@@ -300,6 +310,7 @@ export interface LoadConfig {
   expected_reasons: string[];
   detail_retain_days?: number | null;
   detail_retain_rows?: number | null;
+  callbacks?: CallbackRunSpec | null;
 }
 
 export interface LoadProfile extends LoadConfig {
@@ -356,6 +367,7 @@ export interface CreateRunRequest {
   expected_reasons?: string[] | null;
   detail_retain_days?: number | null;
   detail_retain_rows?: number | null;
+  callbacks?: CallbackRunSpec | null;
   assert?: AssertSpec | null;
 }
 
@@ -376,6 +388,10 @@ export interface ActualMetrics {
   error_rate?: number | null;
   achieved_qps?: number | null;
   qps_ratio?: number | null;
+  callback_delivery_rate?: number | null;
+  callback_invalid_signatures?: number | null;
+  callback_p95_ms?: number | null;
+  callback_p99_ms?: number | null;
 }
 
 export interface Verdict {
@@ -765,6 +781,7 @@ export interface ReportPayload {
   snapshot?: unknown;
   verdict?: Verdict | null;
   breakdown?: ReportBreakdown;
+  callbacks?: RunCallbacksReport | null;
 }
 
 export interface CompareMetricDiff {
@@ -869,4 +886,277 @@ export interface ProbesQuery {
   saved_request_id?: string;
   protocol?: string;
   q?: string;
+}
+
+// ---------------------------------------------------------------------------
+// Callbacks (Webhook Receiver, Forensics & Reconciliation)
+// ---------------------------------------------------------------------------
+
+export interface HttpHmacConfig {
+  signature_header: string;
+  timestamp_header: string;
+  signature_encoding: string;
+  event_id_path?: string | null;
+  event_id_header?: string | null;
+}
+
+export interface FaultPolicy {
+  mode: "always_ack" | "fail_first_n_then_ack" | "always_fail" | "probabilistic" | string;
+  fail_count?: number | null;
+  fail_status?: number | null;
+  timeout_delay_ms?: number | null;
+  error_rate?: number | null;
+  error_status?: number | null;
+  slow_rate?: number | null;
+  slow_delay_ms?: number | null;
+}
+
+export interface CallbackEndpointView {
+  id: string;
+  slug: string;
+  name: string;
+  enabled: boolean;
+  protocol: "mazbri" | "http_hmac" | string;
+  has_secret_key: boolean;
+  secret_key_masked: string;
+  protocol_config: HttpHmacConfig;
+  max_skew_secs: number;
+  reject_invalid_sig: boolean;
+  ack_preset:
+    | "insure_core_ack"
+    | "bank_risk_ack"
+    | "logistics_edi_ack"
+    | "custom"
+    | string;
+  ack_template_json?: string | null;
+  latency_min_ms: number;
+  latency_max_ms: number;
+  fault_policy: FaultPolicy;
+  max_retain_rows: number;
+  retain_days?: number | null;
+  ingest_path: string;
+  total_deliveries: number;
+  valid_deliveries: number;
+  invalid_sig_deliveries: number;
+  acked_deliveries: number;
+  last_received_at_ms?: number | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface CallbackEndpointInput {
+  slug: string;
+  name: string;
+  enabled?: boolean;
+  protocol?: "mazbri" | "http_hmac" | string;
+  secret_key?: string | null;
+  protocol_config?: HttpHmacConfig | null;
+  max_skew_secs?: number;
+  reject_invalid_sig?: boolean;
+  ack_preset?: string;
+  ack_template_json?: string | null;
+  latency_min_ms?: number;
+  latency_max_ms?: number;
+  fault_policy?: FaultPolicy;
+  max_retain_rows?: number;
+  retain_days?: number | null;
+}
+
+export interface CallbackDeliverySummary {
+  id: number;
+  endpoint_id: string;
+  received_at_ms: number;
+  event_id?: string | null;
+  tenant_id?: string | null;
+  product_id?: string | null;
+  attempt_seq: number;
+  sig_status: string;
+  sig_error?: string | null;
+  timestamp_header?: string | null;
+  skew_ms?: number | null;
+  schema_valid: boolean;
+  schema_error?: string | null;
+  payload_bytes: number;
+  response_status: number;
+  response_delay_ms: number;
+  receipt_no?: string | null;
+  fault_applied?: string | null;
+  remote_addr?: string | null;
+}
+
+export interface CallbackDeliveryDetail extends CallbackDeliverySummary {
+  request_headers: Record<string, string>;
+  payload_raw: string;
+  payload_json?: unknown;
+  response_body?: string | null;
+}
+
+export interface CallbackDeliveriesPage {
+  items: CallbackDeliverySummary[];
+  total: number;
+}
+
+export interface CallbackDeliveriesQuery {
+  limit?: number;
+  offset?: number;
+  event_id?: string;
+  sig_status?: string;
+  product_id?: string;
+  tenant_id?: string;
+  from_ms?: number;
+  to_ms?: number;
+}
+
+export interface CallbackLatencyQuantiles {
+  count: number;
+  min_us: number | null;
+  avg_us: number | null;
+  stdev_us: number | null;
+  p50_us: number | null;
+  p75_us: number | null;
+  p90_us: number | null;
+  p95_us: number | null;
+  p99_us: number | null;
+  p999_us: number | null;
+  max_us: number | null;
+  cdf?: HistogramBin[];
+}
+
+export interface CallbackEndpointReport {
+  endpoint: {
+    id: string;
+    slug: string;
+    name: string;
+    protocol: string;
+    ack_preset: string;
+    ingest_path: string;
+  };
+  summary: {
+    total_deliveries: number;
+    unique_events: number;
+    acked_events: number;
+    retried_deliveries: number;
+    retry_rate: number;
+    response_statuses: Record<string, number>;
+  };
+  security: {
+    sig_valid: number;
+    sig_invalid: number;
+    missing_headers: number;
+    timestamp_expired: number;
+    schema_valid: number;
+    schema_invalid: number;
+    schema_errors: Record<string, number>;
+    clock_skew_ms: {
+      min_skew_ms: number | null;
+      avg_skew_ms: number | null;
+      p99_skew_ms: number | null;
+      max_skew_ms: number | null;
+    };
+  };
+  latency: {
+    wire_dispatch_us: CallbackLatencyQuantiles;
+  };
+  by_product: {
+    product_id: string;
+    deliveries: number;
+    acked: number;
+    sig_valid: number;
+  }[];
+  timeseries: {
+    unix_sec: number;
+    deliveries: number;
+    acked: number;
+  }[];
+}
+
+export interface RunCallbacksReport {
+  endpoints: {
+    id: string;
+    slug: string;
+    name: string;
+    protocol: string;
+    ack_preset: string;
+    ingest_path: string;
+  }[];
+  product_ids: string[];
+  drain: {
+    timeout_secs: number;
+    elapsed_ms: number | null;
+    timed_out: boolean;
+    start_ms: number | null;
+    end_ms: number | null;
+  };
+  reconciliation: {
+    expected_events: number;
+    total_deliveries: number;
+    unique_received: number;
+    unique_acked: number;
+    delivery_rate: number | null;
+    missing_count: number;
+    missing_events: {
+      event_id: string;
+      tenant: string;
+      product_id: string;
+    }[];
+    unmatched_events: number;
+    duplicate_deliveries: number;
+    retried_events: number;
+    attempt_distribution: {
+      first_try: number;
+      second_try: number;
+      third_plus_try: number;
+      unrecovered: number;
+    };
+  };
+  security: {
+    sig_valid: number;
+    sig_invalid: number;
+    missing_headers: number;
+    timestamp_expired: number;
+    schema_valid: number;
+    schema_invalid: number;
+    schema_errors: Record<string, number>;
+    clock_skew_ms: {
+      min_skew_ms: number | null;
+      avg_skew_ms: number | null;
+      p99_skew_ms: number | null;
+      max_skew_ms: number | null;
+    };
+  };
+  latency: {
+    delivery_lag_us: CallbackLatencyQuantiles;
+    turnaround_us: CallbackLatencyQuantiles;
+    wire_dispatch_us: CallbackLatencyQuantiles;
+  };
+  by_tenant_product: {
+    tenant: string;
+    product_id: string;
+    expected: number;
+    unique_acked: number;
+    delivery_rate: number | null;
+    total_deliveries: number;
+    retried: number;
+    retry_rate: number | null;
+    sig_valid: number;
+    sig_valid_rate: number | null;
+    p50_us: number | null;
+    p95_us: number | null;
+    p99_us: number | null;
+  }[];
+  timeseries: {
+    unix_sec: number;
+    forward_qps: number;
+    callback_qps: number;
+    callback_acked_qps: number;
+    callback_p95_us: number | null;
+  }[];
+  anomalies: {
+    kind: string;
+    event_id?: string | null;
+    sig_status?: string | null;
+    response_status?: number | null;
+    schema_error?: string | null;
+    received_at_ms: number;
+  }[];
 }

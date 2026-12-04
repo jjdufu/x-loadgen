@@ -1,10 +1,7 @@
-//! SQL schema for the central database (v5) and per-worker sample databases (v3).
-//!
-//! There is no migration path: a database written by another schema version is
-//! refused at startup and the data directory has to be cleared.
+//! SQL schema for the central database (v6) and per-worker sample databases (v3).
 
 /// Current `PRAGMA user_version` for the central catalog & run database.
-pub const USER_VERSION: i32 = 5;
+pub const USER_VERSION: i32 = 6;
 
 /// Current `PRAGMA user_version` for per-worker sample databases (`wNN.sqlite`).
 pub const WORKER_USER_VERSION: i32 = 3;
@@ -118,6 +115,7 @@ CREATE TABLE IF NOT EXISTS load_profiles (
   expected_reasons_json   TEXT NOT NULL DEFAULT '[]',
   detail_retain_days      INTEGER,
   detail_retain_rows      INTEGER,
+  callbacks_json          TEXT,
   assert_json             TEXT,
   note                    TEXT,
   created_at              INTEGER NOT NULL,
@@ -225,6 +223,115 @@ CREATE TABLE IF NOT EXISTS probe_history (
 CREATE INDEX IF NOT EXISTS idx_probe_history_request_id ON probe_history(request_id);
 CREATE INDEX IF NOT EXISTS idx_probe_history_trace_id ON probe_history(trace_id);
 CREATE INDEX IF NOT EXISTS idx_probe_history_saved ON probe_history(saved_request_id, id);
+
+CREATE TABLE IF NOT EXISTS callback_endpoints (
+  id                   TEXT PRIMARY KEY,
+  slug                 TEXT NOT NULL UNIQUE,
+  name                 TEXT NOT NULL,
+  enabled              INTEGER NOT NULL DEFAULT 1,
+  protocol             TEXT NOT NULL DEFAULT 'mazbri',
+  secret_key           TEXT NOT NULL,
+  protocol_config_json TEXT NOT NULL DEFAULT '{}',
+  max_skew_secs        INTEGER NOT NULL DEFAULT 300,
+  reject_invalid_sig   INTEGER NOT NULL DEFAULT 1,
+  ack_preset           TEXT NOT NULL DEFAULT 'insure_core_ack',
+  ack_template_json    TEXT,
+  latency_min_ms       INTEGER NOT NULL DEFAULT 0,
+  latency_max_ms       INTEGER NOT NULL DEFAULT 0,
+  fault_policy_json    TEXT NOT NULL DEFAULT '{\"mode\":\"always_ack\"}',
+  max_retain_rows      INTEGER NOT NULL DEFAULT 50000,
+  retain_days          INTEGER,
+  created_at           INTEGER NOT NULL,
+  updated_at           INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS callback_deliveries (
+  id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+  endpoint_id             TEXT NOT NULL REFERENCES callback_endpoints(id) ON DELETE CASCADE,
+  received_at_ms          INTEGER NOT NULL,
+  remote_addr             TEXT,
+  event_id                TEXT,
+  tenant_id               TEXT,
+  product_id              TEXT,
+  upstream_status         INTEGER,
+  upstream_success        INTEGER,
+  declared_response_bytes INTEGER,
+  body_encoding           TEXT,
+  signature_header        TEXT,
+  timestamp_header        TEXT,
+  skew_ms                 INTEGER,
+  sig_status              TEXT NOT NULL,
+  schema_valid            INTEGER NOT NULL DEFAULT 0,
+  schema_error            TEXT,
+  attempt_seq             INTEGER NOT NULL DEFAULT 1,
+  response_status         INTEGER NOT NULL,
+  simulated_delay_ms      INTEGER NOT NULL DEFAULT 0,
+  ack_receipt_no          TEXT,
+  ack_body                TEXT,
+  payload_bytes           INTEGER NOT NULL DEFAULT 0,
+  headers_json            TEXT NOT NULL DEFAULT '[]',
+  payload_body            TEXT NOT NULL DEFAULT '',
+  payload_truncated       INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_cb_deliveries_event ON callback_deliveries(event_id);
+CREATE INDEX IF NOT EXISTS idx_cb_deliveries_ep_ts ON callback_deliveries(endpoint_id, received_at_ms DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_cb_deliveries_ep_event ON callback_deliveries(endpoint_id, event_id);
+";
+
+/// Incremental central database DDL applied when migrating losslessly from v5 to v6.
+pub const CENTRAL_MIGRATION_V5_TO_V6: &str = "
+CREATE TABLE IF NOT EXISTS callback_endpoints (
+  id                   TEXT PRIMARY KEY,
+  slug                 TEXT NOT NULL UNIQUE,
+  name                 TEXT NOT NULL,
+  enabled              INTEGER NOT NULL DEFAULT 1,
+  protocol             TEXT NOT NULL DEFAULT 'mazbri',
+  secret_key           TEXT NOT NULL,
+  protocol_config_json TEXT NOT NULL DEFAULT '{}',
+  max_skew_secs        INTEGER NOT NULL DEFAULT 300,
+  reject_invalid_sig   INTEGER NOT NULL DEFAULT 1,
+  ack_preset           TEXT NOT NULL DEFAULT 'insure_core_ack',
+  ack_template_json    TEXT,
+  latency_min_ms       INTEGER NOT NULL DEFAULT 0,
+  latency_max_ms       INTEGER NOT NULL DEFAULT 0,
+  fault_policy_json    TEXT NOT NULL DEFAULT '{\"mode\":\"always_ack\"}',
+  max_retain_rows      INTEGER NOT NULL DEFAULT 50000,
+  retain_days          INTEGER,
+  created_at           INTEGER NOT NULL,
+  updated_at           INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS callback_deliveries (
+  id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+  endpoint_id             TEXT NOT NULL REFERENCES callback_endpoints(id) ON DELETE CASCADE,
+  received_at_ms          INTEGER NOT NULL,
+  remote_addr             TEXT,
+  event_id                TEXT,
+  tenant_id               TEXT,
+  product_id              TEXT,
+  upstream_status         INTEGER,
+  upstream_success        INTEGER,
+  declared_response_bytes INTEGER,
+  body_encoding           TEXT,
+  signature_header        TEXT,
+  timestamp_header        TEXT,
+  skew_ms                 INTEGER,
+  sig_status              TEXT NOT NULL,
+  schema_valid            INTEGER NOT NULL DEFAULT 0,
+  schema_error            TEXT,
+  attempt_seq             INTEGER NOT NULL DEFAULT 1,
+  response_status         INTEGER NOT NULL,
+  simulated_delay_ms      INTEGER NOT NULL DEFAULT 0,
+  ack_receipt_no          TEXT,
+  ack_body                TEXT,
+  payload_bytes           INTEGER NOT NULL DEFAULT 0,
+  headers_json            TEXT NOT NULL DEFAULT '[]',
+  payload_body            TEXT NOT NULL DEFAULT '',
+  payload_truncated       INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_cb_deliveries_event ON callback_deliveries(event_id);
+CREATE INDEX IF NOT EXISTS idx_cb_deliveries_ep_ts ON callback_deliveries(endpoint_id, received_at_ms DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_cb_deliveries_ep_event ON callback_deliveries(endpoint_id, event_id);
 ";
 
 /// Worker database DDL applied when `user_version` is 0.

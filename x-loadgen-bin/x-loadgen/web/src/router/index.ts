@@ -64,6 +64,12 @@ const routes: RouteRecordRaw[] = [
         meta: { title: "负载预设" },
       },
       {
+        path: "callbacks",
+        name: "callbacks",
+        component: () => import("../views/CallbacksView.vue"),
+        meta: { title: "回调" },
+      },
+      {
         path: "docs",
         name: "docs",
         component: () => import("../views/ApiDocsView.vue"),

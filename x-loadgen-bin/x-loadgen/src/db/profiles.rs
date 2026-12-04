@@ -4,6 +4,7 @@
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
+use super::callbacks::CallbackRunSpec;
 use super::error::StoreError;
 use super::workspace::{new_id, non_empty_owned, now_ms};
 use crate::run_assert::AssertSpec;
@@ -87,6 +88,8 @@ pub struct LoadConfig {
     pub detail_retain_days: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail_retain_rows: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callbacks: Option<CallbackRunSpec>,
 }
 
 impl Default for LoadConfig {
@@ -113,6 +116,7 @@ impl Default for LoadConfig {
             expected_reasons: Vec::new(),
             detail_retain_days: None,
             detail_retain_rows: None,
+            callbacks: None,
         }
     }
 }
@@ -123,6 +127,7 @@ impl LoadConfig {
     /// # Errors
     ///
     /// Returns validation error on out-of-range values or invalid combinations.
+    #[allow(clippy::too_many_lines)]
     pub fn validate(
         &self,
         max_qps: Option<u64>,
@@ -227,6 +232,9 @@ impl LoadConfig {
                 "loop_interval_secs must be between 0 and 86400",
             ));
         }
+        if let Some(cb) = self.callbacks.as_ref() {
+            cb.validate()?;
+        }
         self.validate_retention_and_caps(max_qps, max_concurrency)
     }
 
@@ -325,7 +333,7 @@ pub fn list_load_profiles(conn: &Connection) -> Result<Vec<LoadProfile>, StoreEr
                 token_refresh_skew_secs, include_request_id, processes,
                 qps_mode, requests_mode, loop_enabled, rounds, loop_interval_secs,
                 expected_reasons_json, detail_retain_days, detail_retain_rows,
-                assert_json, note, created_at, updated_at, trace_sampled
+                assert_json, note, created_at, updated_at, trace_sampled, callbacks_json
          FROM load_profiles ORDER BY created_at DESC, name ASC",
     )?;
     let rows = stmt.query_map([], profile_from_row)?;
@@ -348,7 +356,7 @@ pub fn get_load_profile_by_id_or_name(
                 token_refresh_skew_secs, include_request_id, processes,
                 qps_mode, requests_mode, loop_enabled, rounds, loop_interval_secs,
                 expected_reasons_json, detail_retain_days, detail_retain_rows,
-                assert_json, note, created_at, updated_at, trace_sampled
+                assert_json, note, created_at, updated_at, trace_sampled, callbacks_json
          FROM load_profiles WHERE id = ?1 OR name = ?1 LIMIT 1",
         params![key],
         profile_from_row,
@@ -369,7 +377,7 @@ pub fn get_load_profile(conn: &Connection, id: &str) -> Result<LoadProfile, Stor
                 token_refresh_skew_secs, include_request_id, processes,
                 qps_mode, requests_mode, loop_enabled, rounds, loop_interval_secs,
                 expected_reasons_json, detail_retain_days, detail_retain_rows,
-                assert_json, note, created_at, updated_at, trace_sampled
+                assert_json, note, created_at, updated_at, trace_sampled, callbacks_json
          FROM load_profiles WHERE id = ?1",
         params![id],
         profile_from_row,
@@ -408,6 +416,12 @@ pub fn create_load_profile(
         .assert
         .as_ref()
         .and_then(|s| serde_json::to_string(s).ok());
+    let callbacks_json = input
+        .config
+        .callbacks
+        .as_ref()
+        .filter(|c| !c.is_empty())
+        .and_then(|c| serde_json::to_string(c).ok());
     conn.execute(
         "INSERT INTO load_profiles (
             id, name, model, qps, concurrency, requests, duration_secs,
@@ -415,14 +429,14 @@ pub fn create_load_profile(
             token_refresh_skew_secs, include_request_id, processes,
             qps_mode, requests_mode, loop_enabled, rounds, loop_interval_secs,
             expected_reasons_json, detail_retain_days, detail_retain_rows,
-            assert_json, note, created_at, updated_at, trace_sampled
+            assert_json, note, created_at, updated_at, trace_sampled, callbacks_json
          ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, ?7,
             ?8, ?9, ?10, ?11,
             ?12, ?13, ?14,
             ?15, ?16, ?17, ?18, ?19,
             ?20, ?21, ?22,
-            ?23, ?24, ?25, ?25, ?26
+            ?23, ?24, ?25, ?25, ?26, ?27
          )",
         params![
             id,
@@ -450,7 +464,8 @@ pub fn create_load_profile(
             assert_json,
             non_empty_owned(input.note.as_deref()),
             now,
-            i64::from(input.config.trace_sampled)
+            i64::from(input.config.trace_sampled),
+            callbacks_json
         ],
     )
     .map_err(|err| map_unique_err(err, name))?;
@@ -488,6 +503,12 @@ pub fn update_load_profile(
         .assert
         .as_ref()
         .and_then(|s| serde_json::to_string(s).ok());
+    let callbacks_json = input
+        .config
+        .callbacks
+        .as_ref()
+        .filter(|c| !c.is_empty())
+        .and_then(|c| serde_json::to_string(c).ok());
     conn.execute(
         "UPDATE load_profiles SET
             name = ?1, model = ?2, qps = ?3, concurrency = ?4, requests = ?5,
@@ -498,7 +519,7 @@ pub fn update_load_profile(
             loop_interval_secs = ?18, expected_reasons_json = ?19,
             detail_retain_days = ?20, detail_retain_rows = ?21,
             assert_json = ?22, note = ?23, updated_at = ?24,
-            trace_sampled = ?26
+            trace_sampled = ?26, callbacks_json = ?27
          WHERE id = ?25",
         params![
             name,
@@ -526,7 +547,8 @@ pub fn update_load_profile(
             non_empty_owned(input.note.as_deref()),
             now,
             id,
-            i64::from(input.config.trace_sampled)
+            i64::from(input.config.trace_sampled),
+            callbacks_json
         ],
     )
     .map_err(|err| map_unique_err(err, name))?;
@@ -562,6 +584,7 @@ pub fn delete_load_profile(conn: &Connection, id: &str) -> Result<(), StoreError
 fn profile_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LoadProfile> {
     let reasons_raw: String = row.get(19)?;
     let assert_raw: Option<String> = row.get(22)?;
+    let callbacks_raw: Option<String> = row.get(27)?;
     Ok(LoadProfile {
         id: row.get(0)?,
         name: row.get(1)?,
@@ -587,6 +610,7 @@ fn profile_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LoadProfile> {
             expected_reasons: serde_json::from_str(&reasons_raw).unwrap_or_default(),
             detail_retain_days: row.get(20)?,
             detail_retain_rows: row.get(21)?,
+            callbacks: callbacks_raw.and_then(|s| serde_json::from_str(&s).ok()),
         },
         assert: assert_raw.and_then(|s| serde_json::from_str(&s).ok()),
         note: row.get(23)?,

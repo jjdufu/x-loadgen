@@ -304,6 +304,11 @@ pub fn compile_run_snapshot(
     };
     create.apply_to(&mut load_config)?;
     load_config.validate(max_qps, max_concurrency)?;
+    if let Some(cb) = load_config.callbacks.as_ref().filter(|c| !c.is_empty()) {
+        for ep_id in &cb.endpoint_ids {
+            crate::db::callbacks::get_endpoint_record(conn, ep_id)?;
+        }
+    }
 
     let assert = create.assert_spec(profile_assert.as_ref());
     if let Some(spec) = &assert {

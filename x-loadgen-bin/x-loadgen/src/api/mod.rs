@@ -1,6 +1,7 @@
 //! HTTP API surface.
 
 pub mod auth;
+pub mod callbacks;
 pub mod collections;
 pub mod environments;
 pub mod error;
@@ -15,6 +16,8 @@ pub mod static_files;
 
 #[cfg(test)]
 mod automation_tests;
+#[cfg(test)]
+mod callback_tests;
 #[cfg(test)]
 mod catalog_tests;
 #[cfg(test)]

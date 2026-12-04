@@ -405,6 +405,7 @@ function applyProfilePreset(profileId: string): void {
     expected_reasons: cloneJson(found.expected_reasons ?? []),
     detail_retain_days: found.detail_retain_days ?? null,
     detail_retain_rows: found.detail_retain_rows ?? null,
+    callbacks: found.callbacks ? cloneJson(found.callbacks) : null,
   };
   assertSpec.value = found.assert ? cloneJson(found.assert) : null;
 }
@@ -438,6 +439,10 @@ async function launchRun(): Promise<void> {
     clear_rounds: cfg.loop_enabled && !cfg.rounds ? true : null,
     loop_interval_secs: cfg.loop_interval_secs,
     expected_reasons: cfg.expected_reasons,
+    callbacks:
+      cfg.callbacks && cfg.callbacks.endpoint_ids.length > 0
+        ? cfg.callbacks
+        : null,
     assert: assertSpec.value,
   };
 

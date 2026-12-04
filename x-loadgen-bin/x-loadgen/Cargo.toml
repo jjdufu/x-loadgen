@@ -24,12 +24,16 @@ clap = { workspace = true }
 futures = { workspace = true }
 getrandom = { workspace = true }
 hdrhistogram = { workspace = true }
+hex = { workspace = true }
+hmac = { workspace = true }
 x-loadgen-core = { workspace = true }
 x-loadgen-sdk = { workspace = true }
+rand = { workspace = true }
 reqwest = { workspace = true }
 rusqlite = { workspace = true }
 rust-embed = { workspace = true }
 serde = { workspace = true }
+sha2 = { workspace = true }
 subtle = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

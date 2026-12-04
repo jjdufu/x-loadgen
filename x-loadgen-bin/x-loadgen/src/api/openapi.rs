@@ -108,6 +108,16 @@ fn expected_router_operations() -> Vec<(&'static str, &'static str)> {
         ("GET", "/api/v1/runs/{id}/report.json"),
         ("GET", "/api/v1/runs/{id}/report.html"),
         ("GET", "/api/v1/runs/{id}/samples"),
+        ("GET", "/api/v1/callbacks/endpoints"),
+        ("POST", "/api/v1/callbacks/endpoints"),
+        ("GET", "/api/v1/callbacks/endpoints/{id}"),
+        ("PUT", "/api/v1/callbacks/endpoints/{id}"),
+        ("DELETE", "/api/v1/callbacks/endpoints/{id}"),
+        ("GET", "/api/v1/callbacks/endpoints/{id}/deliveries"),
+        ("DELETE", "/api/v1/callbacks/endpoints/{id}/deliveries"),
+        ("GET", "/api/v1/callbacks/endpoints/{id}/report"),
+        ("GET", "/api/v1/callbacks/deliveries/{id}"),
+        ("POST", "/api/v1/callbacks/ingest/{slug}"),
     ]
 }
 

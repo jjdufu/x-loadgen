@@ -1,5 +1,11 @@
 import { http, type RequestOptions } from "./http";
 import type {
+  CallbackDeliveriesPage,
+  CallbackDeliveriesQuery,
+  CallbackDeliveryDetail,
+  CallbackEndpointInput,
+  CallbackEndpointReport,
+  CallbackEndpointView,
   CollectionInput,
   CollectionNode,
   CompareReportPayload,
@@ -244,5 +250,54 @@ export const api = {
   downloadReportBlob: (id: string, kind: "json" | "html") =>
     http
       .get<Blob>(`/api/v1/runs/${id}/report.${kind}`, { responseType: "blob" })
+      .then((r) => r.data),
+
+  // Callback Endpoints & Forensics
+  listCallbackEndpoints: () =>
+    http
+      .get<CallbackEndpointView[]>("/api/v1/callbacks/endpoints")
+      .then((r) => r.data),
+  getCallbackEndpoint: (id: string) =>
+    http
+      .get<CallbackEndpointView>(`/api/v1/callbacks/endpoints/${id}`)
+      .then((r) => r.data),
+  createCallbackEndpoint: (input: CallbackEndpointInput) =>
+    http
+      .post<CallbackEndpointView>("/api/v1/callbacks/endpoints", input)
+      .then((r) => r.data),
+  updateCallbackEndpoint: (id: string, input: CallbackEndpointInput) =>
+    http
+      .put<CallbackEndpointView>(`/api/v1/callbacks/endpoints/${id}`, input)
+      .then((r) => r.data),
+  deleteCallbackEndpoint: (id: string) =>
+    http
+      .delete<void>(`/api/v1/callbacks/endpoints/${id}`)
+      .then((r) => r.data),
+  listCallbackDeliveries: (id: string, params?: CallbackDeliveriesQuery) =>
+    http
+      .get<CallbackDeliveriesPage>(
+        `/api/v1/callbacks/endpoints/${id}/deliveries`,
+        { params },
+      )
+      .then((r) => r.data),
+  clearCallbackDeliveries: (id: string) =>
+    http
+      .delete<{ deleted: number }>(
+        `/api/v1/callbacks/endpoints/${id}/deliveries`,
+      )
+      .then((r) => r.data),
+  getCallbackDelivery: (deliveryId: number) =>
+    http
+      .get<CallbackDeliveryDetail>(`/api/v1/callbacks/deliveries/${deliveryId}`)
+      .then((r) => r.data),
+  getCallbackEndpointReport: (
+    id: string,
+    params?: { from_ms?: number; to_ms?: number },
+  ) =>
+    http
+      .get<CallbackEndpointReport>(
+        `/api/v1/callbacks/endpoints/${id}/report`,
+        { params },
+      )
       .then((r) => r.data),
 };

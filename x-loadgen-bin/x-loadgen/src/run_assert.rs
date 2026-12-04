@@ -37,6 +37,18 @@ pub struct AssertSpec {
     /// at its average (half) rate; gaps between loop windows are excluded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_qps_ratio: Option<f64>,
+    /// Lower bound on callback delivery rate (`unique_acked / expected_events`, 0–1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_callback_delivery_rate: Option<f64>,
+    /// Upper bound on invalid callback signatures (`sig_invalid + missing_headers + timestamp_expired`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_callback_invalid_signatures: Option<u64>,
+    /// Upper bound on callback delivery lag p95 latency, in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callback_p95_ms: Option<f64>,
+    /// Upper bound on callback delivery lag p99 latency, in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callback_p99_ms: Option<f64>,
 }
 
 impl AssertSpec {
@@ -49,6 +61,10 @@ impl AssertSpec {
             && self.max_ms.is_none()
             && self.max_error_rate.is_none()
             && self.min_qps_ratio.is_none()
+            && self.min_callback_delivery_rate.is_none()
+            && self.max_callback_invalid_signatures.is_none()
+            && self.callback_p95_ms.is_none()
+            && self.callback_p99_ms.is_none()
     }
 
     /// Reject non-positive latencies, error rates outside `[0, 1]`, or a
@@ -63,6 +79,8 @@ impl AssertSpec {
             ("p95_ms", self.p95_ms),
             ("p99_ms", self.p99_ms),
             ("max_ms", self.max_ms),
+            ("callback_p95_ms", self.callback_p95_ms),
+            ("callback_p99_ms", self.callback_p99_ms),
         ] {
             if let Some(v) = value
                 && v <= 0.0
@@ -83,6 +101,13 @@ impl AssertSpec {
             && ratio <= 0.0
         {
             return Err(StoreError::invalid("min_qps_ratio must be greater than 0"));
+        }
+        if let Some(rate) = self.min_callback_delivery_rate
+            && !(0.0..=1.0).contains(&rate)
+        {
+            return Err(StoreError::invalid(
+                "min_callback_delivery_rate must be between 0 and 1 inclusive",
+            ));
         }
         Ok(())
     }
@@ -112,6 +137,14 @@ pub struct ActualMetrics {
     pub qps_ratio: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub elapsed_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub callback_delivery_rate: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub callback_invalid_signatures: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub callback_p95_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub callback_p99_ms: Option<f64>,
 }
 
 /// Raw counters and timings used to build [`ActualMetrics`].
@@ -126,6 +159,10 @@ pub struct ActualParts {
     pub max_us: Option<u64>,
     pub configured_qps: Option<u64>,
     pub elapsed_ms: Option<i64>,
+    pub callback_delivery_rate: Option<f64>,
+    pub callback_invalid_signatures: Option<u64>,
+    pub callback_p95_us: Option<u64>,
+    pub callback_p99_us: Option<u64>,
 }
 
 impl ActualMetrics {
@@ -159,6 +196,10 @@ impl ActualMetrics {
             configured_qps: configured,
             qps_ratio,
             elapsed_ms: parts.elapsed_ms,
+            callback_delivery_rate: parts.callback_delivery_rate,
+            callback_invalid_signatures: parts.callback_invalid_signatures,
+            callback_p95_ms: parts.callback_p95_us.map(us_to_ms),
+            callback_p99_ms: parts.callback_p99_us.map(us_to_ms),
         }
     }
 }
@@ -226,6 +267,30 @@ pub fn evaluate(spec: Option<&AssertSpec>, actual: &ActualMetrics, running: bool
         "min_qps_ratio",
         spec.min_qps_ratio,
         actual.qps_ratio,
+    );
+    push_lower(
+        &mut failed,
+        "min_callback_delivery_rate",
+        spec.min_callback_delivery_rate,
+        actual.callback_delivery_rate,
+    );
+    push_upper(
+        &mut failed,
+        "max_callback_invalid_signatures",
+        spec.max_callback_invalid_signatures.map(u64_to_f64),
+        actual.callback_invalid_signatures.map(u64_to_f64),
+    );
+    push_upper(
+        &mut failed,
+        "callback_p95_ms",
+        spec.callback_p95_ms,
+        actual.callback_p95_ms,
+    );
+    push_upper(
+        &mut failed,
+        "callback_p99_ms",
+        spec.callback_p99_ms,
+        actual.callback_p99_ms,
     );
     let result = if running {
         VerdictResult::Pending
@@ -338,6 +403,7 @@ mod tests {
             max_us: Some(5_000),
             configured_qps: Some(qps),
             elapsed_ms: Some(elapsed_ms),
+            ..super::ActualParts::default()
         })
     }
 

@@ -274,6 +274,73 @@
       </div>
     </details>
 
+    <!-- Callback Binding -->
+    <details class="group rounded-lg border border-border bg-card">
+      <summary
+        class="flex cursor-pointer items-center justify-between px-4 py-3 text-sm font-medium text-foreground select-none"
+      >
+        <span>异步回调对账</span>
+        <span class="font-mono text-xs text-muted-foreground tabular-nums">
+          {{ selectedCallbackIds.length ? `${selectedCallbackIds.length} 端点 · 冷却 ${drainTimeoutSecs}s` : "未启用" }}
+        </span>
+      </summary>
+      <div class="space-y-4 border-t border-border p-4">
+        <div v-if="callbackEndpoints.length === 0" class="text-xs text-muted-foreground">
+          暂无回调端点
+        </div>
+        <div v-else class="space-y-2">
+          <div class="text-xs font-medium text-muted-foreground">接收端点</div>
+          <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            <label
+              v-for="ep in callbackEndpoints"
+              :key="ep.id"
+              class="flex cursor-pointer items-center justify-between gap-2 rounded-md border border-border bg-surface/50 px-3 py-2 text-xs"
+            >
+              <span class="flex min-w-0 items-center gap-2">
+                <input
+                  type="checkbox"
+                  :checked="selectedCallbackIds.includes(ep.id)"
+                  class="h-3.5 w-3.5 cursor-pointer rounded border-input accent-foreground"
+                  @change="toggleCallbackEndpoint(ep.id)"
+                />
+                <span class="truncate font-medium text-foreground">{{ ep.name }}</span>
+              </span>
+              <span class="shrink-0 font-mono text-[11px] text-muted-foreground">
+                {{ ep.slug }}
+              </span>
+            </label>
+          </div>
+        </div>
+
+        <div v-if="selectedCallbackIds.length > 0" class="grid grid-cols-1 gap-4 md:grid-cols-2">
+          <div class="space-y-1.5">
+            <label class="block text-xs font-medium text-muted-foreground whitespace-nowrap">
+              产品过滤 (逗号分隔)
+            </label>
+            <UiInput
+              :model-value="callbackProductsText"
+              mono
+              placeholder="30000101, 30000102"
+              @update:model-value="updateCallbackProducts"
+            />
+          </div>
+          <div class="space-y-1.5">
+            <label class="block text-xs font-medium text-muted-foreground whitespace-nowrap">
+              冷却窗口 (秒)
+            </label>
+            <UiInput
+              :model-value="drainTimeoutSecs"
+              type="number"
+              min="1"
+              max="300"
+              mono
+              @update:model-value="updateDrainTimeout"
+            />
+          </div>
+        </div>
+      </div>
+    </details>
+
     <!-- SLA Assertions -->
     <details class="group rounded-lg border border-border bg-card">
       <summary
@@ -281,7 +348,7 @@
       >
         <span>SLA 判定阈值（可选）</span>
         <span class="text-xs text-muted-foreground">
-          p95 / p99 / 错误率 / QPS 达成率
+          p95 / p99 / 错误率 / QPS / 回调
         </span>
       </summary>
       <div class="grid grid-cols-2 gap-4 border-t border-border p-4 md:grid-cols-3">
@@ -295,7 +362,7 @@
             min="0"
             step="0.1"
             mono
-            placeholder="不限"
+            placeholder="50"
             @update:model-value="(v) => patchAssert('p50_ms', v)"
           />
         </div>
@@ -309,7 +376,7 @@
             min="0"
             step="0.1"
             mono
-            placeholder="例如 100"
+            placeholder="100"
             @update:model-value="(v) => patchAssert('p95_ms', v)"
           />
         </div>
@@ -323,7 +390,7 @@
             min="0"
             step="0.1"
             mono
-            placeholder="例如 250"
+            placeholder="250"
             @update:model-value="(v) => patchAssert('p99_ms', v)"
           />
         </div>
@@ -338,7 +405,7 @@
             max="1"
             step="0.001"
             mono
-            placeholder="例如 0.01"
+            placeholder="0.01"
             @update:model-value="(v) => patchAssert('max_error_rate', v)"
           />
         </div>
@@ -353,7 +420,7 @@
             max="1"
             step="0.05"
             mono
-            placeholder="例如 0.9"
+            placeholder="0.9"
             @update:model-value="(v) => patchAssert('min_qps_ratio', v)"
           />
         </div>
@@ -367,8 +434,65 @@
             min="0"
             step="1"
             mono
-            placeholder="不限"
+            placeholder="1000"
             @update:model-value="(v) => patchAssert('max_ms', v)"
+          />
+        </div>
+        <div class="space-y-1.5">
+          <label class="block text-xs font-medium text-muted-foreground whitespace-nowrap">
+            回调到达率下限 (0–1)
+          </label>
+          <UiInput
+            :model-value="assertSpec?.min_callback_delivery_rate ?? ''"
+            type="number"
+            min="0"
+            max="1"
+            step="0.01"
+            mono
+            placeholder="1.0"
+            @update:model-value="(v) => patchAssert('min_callback_delivery_rate', v)"
+          />
+        </div>
+        <div class="space-y-1.5">
+          <label class="block text-xs font-medium text-muted-foreground whitespace-nowrap">
+            回调验签失败上限
+          </label>
+          <UiInput
+            :model-value="assertSpec?.max_callback_invalid_signatures ?? ''"
+            type="number"
+            min="0"
+            step="1"
+            mono
+            placeholder="0"
+            @update:model-value="(v) => patchAssert('max_callback_invalid_signatures', v)"
+          />
+        </div>
+        <div class="space-y-1.5">
+          <label class="block text-xs font-medium text-muted-foreground whitespace-nowrap">
+            回调 P95 上限 (ms)
+          </label>
+          <UiInput
+            :model-value="assertSpec?.callback_p95_ms ?? ''"
+            type="number"
+            min="0"
+            step="1"
+            mono
+            placeholder="2000"
+            @update:model-value="(v) => patchAssert('callback_p95_ms', v)"
+          />
+        </div>
+        <div class="space-y-1.5">
+          <label class="block text-xs font-medium text-muted-foreground whitespace-nowrap">
+            回调 P99 上限 (ms)
+          </label>
+          <UiInput
+            :model-value="assertSpec?.callback_p99_ms ?? ''"
+            type="number"
+            min="0"
+            step="1"
+            mono
+            placeholder="5000"
+            @update:model-value="(v) => patchAssert('callback_p99_ms', v)"
           />
         </div>
       </div>
@@ -377,8 +501,13 @@
 </template>
 
 <script setup lang="ts">
-import { computed } from "vue";
-import type { AssertSpec, LoadConfig } from "../../api/types";
+import { computed, onMounted, ref } from "vue";
+import { api } from "../../api/workspace";
+import type {
+  AssertSpec,
+  CallbackEndpointView,
+  LoadConfig,
+} from "../../api/types";
 import UiInput from "../ui/UiInput.vue";
 import UiSelect from "../ui/UiSelect.vue";
 import UiSwitch from "../ui/UiSwitch.vue";
@@ -394,6 +523,71 @@ const emit = defineEmits<{
 }>();
 
 const config = computed(() => props.modelValue);
+const callbackEndpoints = ref<CallbackEndpointView[]>([]);
+
+onMounted(() => {
+  void api
+    .listCallbackEndpoints()
+    .then((rows) => {
+      callbackEndpoints.value = rows;
+    })
+    .catch(() => {});
+});
+
+const selectedCallbackIds = computed(
+  () => config.value.callbacks?.endpoint_ids ?? [],
+);
+const drainTimeoutSecs = computed(
+  () => config.value.callbacks?.drain_timeout_secs ?? 15,
+);
+const callbackProductsText = computed(() =>
+  (config.value.callbacks?.product_ids ?? []).join(", "),
+);
+
+function toggleCallbackEndpoint(id: string): void {
+  const prev = selectedCallbackIds.value;
+  const nextIds = prev.includes(id)
+    ? prev.filter((x) => x !== id)
+    : [...prev, id];
+  if (nextIds.length === 0) {
+    patch({ callbacks: null });
+  } else {
+    patch({
+      callbacks: {
+        endpoint_ids: nextIds,
+        product_ids: config.value.callbacks?.product_ids ?? [],
+        drain_timeout_secs: drainTimeoutSecs.value,
+      },
+    });
+  }
+}
+
+function updateCallbackProducts(raw: string): void {
+  if (selectedCallbackIds.value.length === 0) return;
+  const productIds = raw
+    .split(/[\s,，]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  patch({
+    callbacks: {
+      endpoint_ids: selectedCallbackIds.value,
+      product_ids: productIds,
+      drain_timeout_secs: drainTimeoutSecs.value,
+    },
+  });
+}
+
+function updateDrainTimeout(raw: string): void {
+  if (selectedCallbackIds.value.length === 0) return;
+  const secs = Math.min(300, Math.max(1, Number(raw) || 15));
+  patch({
+    callbacks: {
+      endpoint_ids: selectedCallbackIds.value,
+      product_ids: config.value.callbacks?.product_ids ?? [],
+      drain_timeout_secs: secs,
+    },
+  });
+}
 
 const budgetKind = computed<"duration" | "requests">(() =>
   config.value.requests !== null && config.value.requests !== undefined

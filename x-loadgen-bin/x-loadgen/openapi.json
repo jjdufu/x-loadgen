@@ -47,6 +47,10 @@
     {
       "name": "runs",
       "description": "压测任务编排、在线动态调流、SSE 实时指标、明细样本与离线报告"
+    },
+    {
+      "name": "callbacks",
+      "description": "跨机回调接收端点、验签取证、故障演练与对账报告"
     }
   ],
   "paths": {
@@ -3282,6 +3286,471 @@
           }
         }
       }
+    },
+    "/api/v1/callbacks/endpoints": {
+      "get": {
+        "tags": [
+          "callbacks"
+        ],
+        "summary": "列出全部回调接收端点（密钥脱敏，含实时计数）",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "端点列表",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/CallbackEndpointView"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "callbacks"
+        ],
+        "summary": "创建回调接收端点",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CallbackEndpointInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "已创建",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CallbackEndpointView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数非法",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "slug 冲突",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/callbacks/endpoints/{id}": {
+      "get": {
+        "tags": [
+          "callbacks"
+        ],
+        "summary": "获取单个回调接收端点详情",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "端点详情",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CallbackEndpointView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "不存在",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "callbacks"
+        ],
+        "summary": "更新回调接收端点（留空 secret_key 则沿用原密钥）",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CallbackEndpointInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "已更新",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CallbackEndpointView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "不存在",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "callbacks"
+        ],
+        "summary": "删除回调接收端点并级联清理投递明细",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "已删除"
+          },
+          "404": {
+            "description": "不存在",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/callbacks/endpoints/{id}/deliveries": {
+      "get": {
+        "tags": [
+          "callbacks"
+        ],
+        "summary": "分页查询指定端点的回调投递明细",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "event_id",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "sig_status",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "product_id",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "tenant_id",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "from_ms",
+            "in": "query",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "to_ms",
+            "in": "query",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "after_id",
+            "in": "query",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "投递分页列表",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "callbacks"
+        ],
+        "summary": "清空指定端点的全部投递明细",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "已清空",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/callbacks/endpoints/{id}/report": {
+      "get": {
+        "tags": [
+          "callbacks"
+        ],
+        "summary": "生成指定端点的结构化回调验收报告",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "from_ms",
+            "in": "query",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "to_ms",
+            "in": "query",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "回调端点报告",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/callbacks/deliveries/{id}": {
+      "get": {
+        "tags": [
+          "callbacks"
+        ],
+        "summary": "查询单条回调投递完整请求头、验签诊断、原始载荷与回执报文",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "投递详情",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "不存在",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/callbacks/ingest/{slug}": {
+      "post": {
+        "tags": [
+          "callbacks"
+        ],
+        "summary": "跨机回调入站接收口（免 Bearer，HMAC-SHA256 验签，限单包 2 MiB）",
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "业务回执签收"
+          },
+          "401": {
+            "description": "HMAC 验签失败"
+          },
+          "404": {
+            "description": "端点不存在或已停用"
+          },
+          "503": {
+            "description": "故障策略注入的可重试错误"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -3447,6 +3916,23 @@
           "min_qps_ratio": {
             "type": "number",
             "exclusiveMinimum": 0
+          },
+          "min_callback_delivery_rate": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          },
+          "max_callback_invalid_signatures": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "callback_p95_ms": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
+          "callback_p99_ms": {
+            "type": "number",
+            "exclusiveMinimum": 0
           }
         }
       },
@@ -3583,6 +4069,9 @@
           },
           "assert": {
             "$ref": "#/components/schemas/AssertSpec"
+          },
+          "callbacks": {
+            "$ref": "#/components/schemas/CallbackRunSpec"
           }
         }
       },
@@ -4808,6 +5297,131 @@
         "properties": {
           "breakdown": {
             "$ref": "#/components/schemas/ReportBreakdown"
+          }
+        }
+      },
+      "CallbackRunSpec": {
+        "type": "object",
+        "properties": {
+          "endpoint_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "product_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "drain_timeout_secs": {
+            "type": "integer",
+            "default": 30,
+            "minimum": 1,
+            "maximum": 300
+          }
+        }
+      },
+      "CallbackEndpointInput": {
+        "type": "object",
+        "required": [
+          "slug",
+          "name"
+        ],
+        "properties": {
+          "slug": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "protocol": {
+            "type": "string",
+            "enum": [
+              "mazbri",
+              "http_hmac"
+            ]
+          },
+          "secret_key": {
+            "type": "string"
+          },
+          "max_skew_secs": {
+            "type": "integer"
+          },
+          "reject_invalid_sig": {
+            "type": "boolean"
+          },
+          "ack_preset": {
+            "type": "string",
+            "enum": [
+              "insure_core_ack",
+              "bank_risk_ack",
+              "logistics_edi_ack",
+              "custom"
+            ]
+          },
+          "ack_template_json": {
+            "type": "string"
+          },
+          "latency_min_ms": {
+            "type": "integer"
+          },
+          "latency_max_ms": {
+            "type": "integer"
+          },
+          "fault_policy": {
+            "type": "object"
+          },
+          "max_retain_rows": {
+            "type": "integer"
+          },
+          "retain_days": {
+            "type": "integer"
+          }
+        }
+      },
+      "CallbackEndpointView": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "slug": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "protocol": {
+            "type": "string"
+          },
+          "has_secret_key": {
+            "type": "boolean"
+          },
+          "secret_key_masked": {
+            "type": "string"
+          },
+          "ingest_path": {
+            "type": "string"
+          },
+          "total_deliveries": {
+            "type": "integer"
+          },
+          "valid_deliveries": {
+            "type": "integer"
+          },
+          "invalid_sig_deliveries": {
+            "type": "integer"
+          },
+          "acked_deliveries": {
+            "type": "integer"
           }
         }
       }

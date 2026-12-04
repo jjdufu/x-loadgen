@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 #[must_use]
 #[allow(clippy::too_many_lines)]
 pub fn build_comparison(base: &Value, target: &Value) -> Value {
-    let metrics = vec![
+    let mut metrics = vec![
         diff_metric(
             "achieved_qps",
             "平均 QPS",
@@ -106,6 +106,56 @@ pub fn build_comparison(base: &Value, target: &Value) -> Value {
             None,
         ),
     ];
+
+    if base.get("callbacks").is_some_and(Value::is_object)
+        || target.get("callbacks").is_some_and(Value::is_object)
+    {
+        let cb_retry_rate = |r: &Value| -> Option<f64> {
+            let expected = num(&r["callbacks"]["reconciliation"]["expected_events"])?;
+            let retried = num(&r["callbacks"]["reconciliation"]["retried_events"])?;
+            (expected > 0.0).then(|| (retried / expected) * 100.0)
+        };
+        metrics.push(diff_metric(
+            "callback_delivery_rate",
+            "回调到达率",
+            "%",
+            num(&base["callbacks"]["reconciliation"]["delivery_rate"]).map(|v| v * 100.0),
+            num(&target["callbacks"]["reconciliation"]["delivery_rate"]).map(|v| v * 100.0),
+            Some(true),
+        ));
+        metrics.push(diff_metric(
+            "callback_retry_rate",
+            "回调重试率",
+            "%",
+            cb_retry_rate(base),
+            cb_retry_rate(target),
+            Some(false),
+        ));
+        metrics.push(diff_metric(
+            "callback_p50_us",
+            "回调 P50 延迟",
+            "us",
+            num(&base["callbacks"]["latency"]["delivery_lag_us"]["p50_us"]),
+            num(&target["callbacks"]["latency"]["delivery_lag_us"]["p50_us"]),
+            Some(false),
+        ));
+        metrics.push(diff_metric(
+            "callback_p95_us",
+            "回调 P95 延迟",
+            "us",
+            num(&base["callbacks"]["latency"]["delivery_lag_us"]["p95_us"]),
+            num(&target["callbacks"]["latency"]["delivery_lag_us"]["p95_us"]),
+            Some(false),
+        ));
+        metrics.push(diff_metric(
+            "callback_p99_us",
+            "回调 P99 延迟",
+            "us",
+            num(&base["callbacks"]["latency"]["delivery_lag_us"]["p99_us"]),
+            num(&target["callbacks"]["latency"]["delivery_lag_us"]["p99_us"]),
+            Some(false),
+        ));
+    }
 
     let config_diff = json!({
         "base": extract_config_summary(base),

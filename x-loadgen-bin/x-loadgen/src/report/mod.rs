@@ -1,6 +1,7 @@
 //! Redacted per-run reports, HTML export, A/B comparison, and merged sample pagination.
 
 pub mod breakdown;
+pub mod callbacks;
 pub mod compare;
 pub mod html;
 pub mod redact;
@@ -46,7 +47,7 @@ pub struct ReportInput<'a> {
 /// # Errors
 ///
 /// Returns an error if window, timeline, or histogram data cannot be read.
-#[allow(clippy::cast_precision_loss)]
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
 pub fn build_report(input: &ReportInput<'_>) -> Result<Value> {
     let raw_snapshot_val =
         serde_json::from_str::<Value>(&input.record.snapshot_json).unwrap_or(Value::Null);
@@ -60,18 +61,36 @@ pub fn build_report(input: &ReportInput<'_>) -> Result<Value> {
     let timeline = list_timeline(input.conn, &input.record.id)?;
     let (counters, latency_stats) = counters_and_latency(input, &windows)?;
     let percentiles = latency_stats_to_json(latency_stats);
-    let verdict = verdict_from_totals(input.record, &windows, &counters, &percentiles);
 
-    let effective_elapsed_ms = verdict.actual.as_ref().and_then(|a| a.elapsed_ms);
-    let effective_elapsed_secs = effective_elapsed_ms
-        .filter(|&ms| ms > 0)
-        .map(|ms| (ms as f64) / 1000.0);
+    let cb_spec = parsed_snap
+        .as_ref()
+        .and_then(|s| s.template.callbacks.as_ref())
+        .filter(|c| !c.is_empty());
+
     let apdex_satisfied_ms = parsed_snap
         .as_ref()
         .and_then(|s| s.assert.as_ref())
         .and_then(|a| a.p95_ms.or_else(|| a.p99_ms.map(|v| v / 2.0)))
         .filter(|&v| v > 0.0)
         .unwrap_or(500.0);
+
+    let effective_elapsed_ms_prelim = effective_elapsed_ms(
+        input.record,
+        &windows,
+        parsed_snap
+            .as_ref()
+            .map_or_else(LoadShape::default, |s| LoadShape {
+                warmup_ms: s.template.warmup_secs.saturating_mul(1000).max(0),
+                ramp_ms: if s.template.model == MODEL_OPEN_LOOP {
+                    s.template.ramp_secs.saturating_mul(1000).max(0)
+                } else {
+                    0
+                },
+            }),
+    );
+    let effective_elapsed_secs = effective_elapsed_ms_prelim
+        .filter(|&ms| ms > 0)
+        .map(|ms| (ms as f64) / 1000.0);
 
     let bd_out = breakdown::build_breakdown(
         input.paths,
@@ -85,6 +104,26 @@ pub fn build_report(input: &ReportInput<'_>) -> Result<Value> {
     )?;
 
     let timeseries = timeseries_points(input, &windows, &bd_out.per_second);
+    let cb_report = if let Some(spec) = cb_spec {
+        Some(callbacks::build_run_callbacks_report(
+            input.paths,
+            input.conn,
+            input.record,
+            spec,
+            &timeline,
+            &timeseries,
+        )?)
+    } else {
+        None
+    };
+
+    let verdict = verdict_from_totals(
+        input.record,
+        &windows,
+        &counters,
+        &percentiles,
+        cb_report.as_ref().map(|c| &c.verdict_metrics),
+    );
     let summary = build_summary(
         input.record,
         parsed_snap.as_ref(),
@@ -121,6 +160,9 @@ pub fn build_report(input: &ReportInput<'_>) -> Result<Value> {
         "timeseries_capacity": RING_CAPACITY,
         "snapshot": snapshot,
     });
+    if let Some(cb) = cb_report {
+        report["callbacks"] = cb.json;
+    }
     apply_secrets(&mut report, &secrets);
     report["verdict"] = serde_json::to_value(&verdict)?;
     Ok(report)
@@ -136,11 +178,32 @@ pub fn compute_verdict(input: &ReportInput<'_>) -> Result<Verdict> {
     let windows = effective_windows(input, &db_windows);
     let (counters, latency_stats) = counters_and_latency(input, &windows)?;
     let percentiles = latency_stats_to_json(latency_stats);
+    let parsed_snap = serde_json::from_str::<RunSnapshot>(&input.record.snapshot_json).ok();
+    let cb_metrics = if let Some(spec) = parsed_snap
+        .as_ref()
+        .and_then(|s| s.template.callbacks.as_ref())
+        .filter(|c| !c.is_empty())
+    {
+        let timeline = list_timeline(input.conn, &input.record.id)?;
+        callbacks::build_run_callbacks_report(
+            input.paths,
+            input.conn,
+            input.record,
+            spec,
+            &timeline,
+            &[],
+        )
+        .ok()
+        .map(|r| r.verdict_metrics)
+    } else {
+        None
+    };
     Ok(verdict_from_totals(
         input.record,
         &windows,
         &counters,
         &percentiles,
+        cb_metrics.as_ref(),
     ))
 }
 
@@ -294,6 +357,7 @@ fn verdict_from_totals(
     windows: &[Value],
     counters: &Value,
     percentiles: &Value,
+    cb_metrics: Option<&callbacks::CallbackVerdictMetrics>,
 ) -> Verdict {
     let snapshot = serde_json::from_str::<RunSnapshot>(&record.snapshot_json).ok();
     let spec: Option<AssertSpec> = snapshot.as_ref().and_then(|s| s.assert.clone());
@@ -327,6 +391,10 @@ fn verdict_from_totals(
         max_us: json_opt_u64(&percentiles["max_us"]),
         configured_qps: configured,
         elapsed_ms,
+        callback_delivery_rate: cb_metrics.and_then(|c| c.delivery_rate),
+        callback_invalid_signatures: cb_metrics.and_then(|c| c.invalid_signatures),
+        callback_p95_us: cb_metrics.and_then(|c| c.p95_us),
+        callback_p99_us: cb_metrics.and_then(|c| c.p99_us),
     });
     evaluate(spec.as_ref(), &actual, status_is_running(&record.status))
 }

@@ -278,6 +278,7 @@ function fmtMetricVal(val: number | null, unit: string): string {
   if (unit === "B/s") return `${formatBytes(val)}/s`;
   if (unit === "%") return `${val.toFixed(2)}%`;
   if (unit === "req/s") return `${val.toFixed(1)} req/s`;
+  if (unit === "count") return `${Math.round(val)}`;
   return val.toFixed(3);
 }
 
@@ -288,6 +289,7 @@ function fmtMetricDelta(val: number | null, unit: string): string {
   if (unit === "B/s") return `${sign}${formatBytes(Math.abs(val))}/s`;
   if (unit === "%") return `${sign}${val.toFixed(2)}%`;
   if (unit === "req/s") return `${sign}${val.toFixed(1)}`;
+  if (unit === "count") return `${sign}${Math.round(val)}`;
   return `${sign}${val.toFixed(3)}`;
 }
 

@@ -229,6 +229,9 @@
           :apdex="apdex"
         />
 
+        <!-- Async Callback Reconciliation -->
+        <ReportCallbacksSection v-if="callbacksReport" :callbacks="callbacksReport" />
+
         <!-- Bottom Detailed Explorer Card -->
         <UiCard class="overflow-hidden">
           <div
@@ -630,6 +633,7 @@ import { api } from "../api/workspace";
 import type {
   ReportBreakdown,
   ReportSummary,
+  RunCallbacksReport,
   RunStats,
   RunView,
   SampleCursor,
@@ -640,6 +644,7 @@ import type {
   WindowRow,
 } from "../api/types";
 import CodeMirrorEditor from "../components/common/CodeMirrorEditor.vue";
+import ReportCallbacksSection from "../components/report/ReportCallbacksSection.vue";
 import ReportChartsGrid from "../components/report/ReportChartsGrid.vue";
 import UiBadge from "../components/ui/UiBadge.vue";
 import UiButton from "../components/ui/UiButton.vue";
@@ -670,6 +675,7 @@ const run = ref<RunView | null>(null);
 const stats = ref<RunStats | null>(null);
 const summary = ref<ReportSummary | null>(null);
 const breakdown = ref<ReportBreakdown | null>(null);
+const callbacksReport = ref<RunCallbacksReport | null>(null);
 const windows = ref<WindowRow[]>([]);
 const timeline = ref<TimelineEvent[]>([]);
 const samples = ref<SampleRow[]>([]);
@@ -787,6 +793,44 @@ const slaRows = computed(() => {
       got: a?.qps_ratio != null ? a.qps_ratio * 100 : null,
       op: "≥",
       unit: "%",
+    },
+    {
+      key: "min_callback_delivery_rate",
+      label: "回调到达率下限",
+      want:
+        v.assert.min_callback_delivery_rate != null
+          ? v.assert.min_callback_delivery_rate * 100
+          : null,
+      got:
+        a?.callback_delivery_rate != null
+          ? a.callback_delivery_rate * 100
+          : null,
+      op: "≥",
+      unit: "%",
+    },
+    {
+      key: "max_callback_invalid_signatures",
+      label: "回调验签失败上限",
+      want: v.assert.max_callback_invalid_signatures,
+      got: a?.callback_invalid_signatures,
+      op: "≤",
+      unit: " 次",
+    },
+    {
+      key: "callback_p95_ms",
+      label: "回调 P95 延迟",
+      want: v.assert.callback_p95_ms,
+      got: a?.callback_p95_ms,
+      op: "≤",
+      unit: " ms",
+    },
+    {
+      key: "callback_p99_ms",
+      label: "回调 P99 延迟",
+      want: v.assert.callback_p99_ms,
+      got: a?.callback_p99_ms,
+      op: "≤",
+      unit: " ms",
     },
   ];
   return defs
@@ -959,6 +1003,7 @@ async function fetchAll(): Promise<void> {
       if (report.timeseries?.length) effectiveSeries = report.timeseries;
       summary.value = report.summary ?? null;
       breakdown.value = report.breakdown ?? null;
+      callbacksReport.value = report.callbacks ?? null;
       if (stats.value && report.percentiles) {
         stats.value = {
           ...stats.value,
@@ -1103,6 +1148,7 @@ async function loadRun(): Promise<void> {
   stats.value = null;
   summary.value = null;
   breakdown.value = null;
+  callbacksReport.value = null;
   windows.value = [];
   timeline.value = [];
   samples.value = [];

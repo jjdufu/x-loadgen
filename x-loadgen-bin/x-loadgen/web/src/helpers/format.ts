@@ -305,6 +305,24 @@ export function formatTimelineEvent(
         detail: `最终状态：${st}${err}`,
       };
     }
+    case "callback_drain_start": {
+      const exp = p.expected_events !== undefined ? String(p.expected_events) : "-";
+      const t = p.drain_timeout_secs !== undefined ? `${String(p.drain_timeout_secs)}s` : "-";
+      return {
+        label: "开始回调冷却",
+        detail: `期望回执 ${exp}，超时 ${t}`,
+      };
+    }
+    case "callback_drain_done": {
+      const ack = p.unique_acked !== undefined ? String(p.unique_acked) : "-";
+      const exp = p.expected_events !== undefined ? String(p.expected_events) : "-";
+      const elapsed = p.drain_elapsed_ms !== undefined ? `${String(p.drain_elapsed_ms)}ms` : "-";
+      const tout = p.timed_out === true ? "（已超时）" : "";
+      return {
+        label: "回调冷却完成",
+        detail: `已确认 ${ack}/${exp}，耗时 ${elapsed}${tout}`,
+      };
+    }
     default: {
       const hasValue =
         rawPayload !== undefined &&
@@ -438,6 +456,7 @@ export function createDefaultLoadConfig(): LoadConfig {
     expected_reasons: [],
     detail_retain_days: null,
     detail_retain_rows: null,
+    callbacks: null,
   };
 }
 

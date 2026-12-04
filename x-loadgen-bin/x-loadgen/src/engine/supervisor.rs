@@ -517,7 +517,7 @@ impl Supervisor {
             let result = crate::engine::cluster::drive_cluster(
                 supervisor.clone(),
                 run_id.clone(),
-                snapshot,
+                snapshot.clone(),
                 Arc::clone(&task),
                 resume_plan,
             )
@@ -526,6 +526,11 @@ impl Supervisor {
             let status = task
                 .cluster_status()
                 .unwrap_or_else(|| STATUS_FINISHED.to_string());
+            if status == STATUS_FINISHED {
+                supervisor
+                    .drain_callbacks(&run_id, &snapshot, &task.cancel)
+                    .await;
+            }
             let error = result.err().map(|err| err.to_string());
             supervisor.finish_run(&run_id, &status, error.as_deref());
         });
@@ -752,8 +757,102 @@ impl Supervisor {
         let _ = cp_handle.await;
         publish_checkpoint(&writer, &metrics, task.window_index(), &self.db, run_id);
         close_writer(&writer);
+        if terminal == STATUS_FINISHED {
+            let drain_cancel = CancellationToken::new();
+            self.drain_callbacks(run_id, snapshot, &drain_cancel).await;
+        }
         self.lock_tasks().remove(run_id);
         Ok(terminal)
+    }
+
+    async fn drain_callbacks(
+        &self,
+        run_id: &str,
+        snapshot: &RunSnapshot,
+        cancel: &CancellationToken,
+    ) {
+        let Some(spec) = snapshot
+            .template
+            .callbacks
+            .as_ref()
+            .filter(|c| !c.is_empty())
+        else {
+            return;
+        };
+        let expected_samples =
+            crate::report::callbacks::load_expected_samples(&self.paths, run_id, &spec.product_ids);
+        let expected_ids: std::collections::HashSet<String> =
+            expected_samples.into_iter().map(|s| s.request_id).collect();
+        let expected_count = expected_ids.len();
+        let start_ms = unix_now_ms();
+        let since_ms = {
+            let conn = self.lock_db();
+            let run_started = get_run(&conn, run_id)
+                .ok()
+                .and_then(|r| r.started_at)
+                .unwrap_or(start_ms)
+                .saturating_sub(1_000);
+            let _ = append_timeline(
+                &conn,
+                run_id,
+                "callback_drain_start",
+                Some(serde_json::json!({
+                    "endpoint_ids": spec.endpoint_ids,
+                    "product_ids": spec.product_ids,
+                    "drain_timeout_secs": spec.drain_timeout_secs,
+                    "expected_events": expected_count,
+                })),
+            );
+            run_started
+        };
+
+        let deadline = tokio::time::Instant::now()
+            + Duration::from_secs(spec.drain_timeout_secs.clamp(1, 300));
+        let mut unique_acked;
+        let mut timed_out = false;
+
+        loop {
+            unique_acked = {
+                let conn = self.lock_db();
+                crate::db::callbacks::count_acked_events(
+                    &conn,
+                    &spec.endpoint_ids,
+                    since_ms,
+                    &expected_ids,
+                )
+                .unwrap_or(0)
+            };
+            if expected_count == 0 || unique_acked >= expected_count {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                timed_out = true;
+                break;
+            }
+            tokio::select! {
+                () = cancel.cancelled() => {
+                    timed_out = true;
+                    break;
+                }
+                () = tokio::time::sleep(Duration::from_millis(200)) => {}
+            }
+        }
+
+        let end_ms = unix_now_ms();
+        let elapsed_ms = end_ms.saturating_sub(start_ms).max(0);
+        let conn = self.lock_db();
+        let _ = append_timeline(
+            &conn,
+            run_id,
+            "callback_drain_done",
+            Some(serde_json::json!({
+                "expected_events": expected_count,
+                "unique_acked": unique_acked,
+                "drain_elapsed_ms": elapsed_ms,
+                "timed_out": timed_out,
+                "drain_end_ms": end_ms,
+            })),
+        );
     }
 
     fn prepare_single_resume(
