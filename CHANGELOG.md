@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.8.2](https://github.com/jjdufu/x-loadgen/compare/v0.8.1...v0.8.2) (2026-12-04)
+
+### Features
+
+* **callbacks:** 新增异步回调接收器、HMAC 验签取证、故障注入与压测回调对账报告 ([210bfb8](https://github.com/jjdufu/x-loadgen/commit/210bfb81f01afe2e8935b27f9c86ec4e71fa48a1))
+
 ## [0.8.1](https://github.com/jjdufu/x-loadgen/compare/v0.8.0...v0.8.1) (2026-12-03)
 
 ### Bug Fixes
