@@ -1,7 +1,7 @@
-//! SQL schema for the central database (v6) and per-worker sample databases (v3).
+//! SQL schema for the central database (v7) and per-worker sample databases (v3).
 
 /// Current `PRAGMA user_version` for the central catalog & run database.
-pub const USER_VERSION: i32 = 6;
+pub const USER_VERSION: i32 = 7;
 
 /// Current `PRAGMA user_version` for per-worker sample databases (`wNN.sqlite`).
 pub const WORKER_USER_VERSION: i32 = 3;
@@ -116,6 +116,7 @@ CREATE TABLE IF NOT EXISTS load_profiles (
   detail_retain_days      INTEGER,
   detail_retain_rows      INTEGER,
   callbacks_json          TEXT,
+  simulation_json         TEXT,
   assert_json             TEXT,
   note                    TEXT,
   created_at              INTEGER NOT NULL,

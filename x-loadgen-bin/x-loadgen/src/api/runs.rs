@@ -563,9 +563,12 @@ pub async fn patch_traffic(
     Json(body): Json<TrafficPatch>,
 ) -> Result<Json<RunView>, ApiError> {
     require_ready_auth(&state, &headers)?;
-    let record = state
-        .supervisor
-        .patch_traffic(&id, body.qps, body.concurrency)?;
+    let record = state.supervisor.patch_traffic(
+        &id,
+        body.qps,
+        body.concurrency,
+        body.traffic_shape.as_ref(),
+    )?;
     Ok(Json(view_from_record(&record, None, None)))
 }
 

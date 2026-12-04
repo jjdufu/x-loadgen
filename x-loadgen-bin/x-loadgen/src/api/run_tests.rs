@@ -1013,3 +1013,150 @@ async fn run_replay_preserves_secrets_detached_and_compare_works() {
     assert_eq!(cmp["target"]["id"], run_ids[1]);
     let _ = shutdown.send(());
 }
+
+#[tokio::test]
+async fn collection_sync_requests_preserves_weights_and_runs_dynamic_simulation() {
+    let tmp = TempDir::new("sim-dynamic");
+    let (mock, _mock_shutdown) = start_mock().await;
+    let (base, shutdown) = start_api(&tmp.path, None).await;
+    let client = client();
+
+    // 1. Create collection and sync 3 requests.
+    let (st, col) = post_json(
+        &client,
+        &format!("{base}/api/v1/collections"),
+        &json!({ "name": "sim-suite", "default_protocol": "http" }),
+    )
+    .await;
+    assert_eq!(st, reqwest::StatusCode::CREATED, "{col}");
+    let cid = col["id"].as_str().expect("cid");
+
+    let (st, synced1) = post_json(
+        &client,
+        &format!("{base}/api/v1/collections/{cid}/sync-requests"),
+        &json!({
+            "preserve_weights": true,
+            "prune_missing": false,
+            "requests": [
+                { "name": "ep-a", "protocol": "http", "method": "GET", "endpoint": format!("{mock}/ok?id={{{{$randomInt(1,100)}}}}"), "weight": 5 },
+                { "name": "ep-b", "protocol": "http", "method": "GET", "endpoint": format!("{mock}/ok?tag={{{{$choice(x|y)}}}}"), "weight": 2 },
+                { "name": "ep-c", "protocol": "http", "method": "GET", "endpoint": format!("{mock}/ok"), "weight": 1 }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(st, reqwest::StatusCode::OK, "{synced1}");
+    assert_eq!(synced1["created"], 3);
+    let first_id = synced1["requests"][0]["id"]
+        .as_str()
+        .expect("ep-a id")
+        .to_string();
+    let second_id = synced1["requests"][1]["id"]
+        .as_str()
+        .expect("ep-b id")
+        .to_string();
+    let third_id = synced1["requests"][2]["id"]
+        .as_str()
+        .expect("ep-c id")
+        .to_string();
+
+    // Re-sync with different default weight: preserve_weights=true must keep weight=5 for ep-a,
+    // and prune_missing=true must delete ep-c.
+    let (st, synced2) = post_json(
+        &client,
+        &format!("{base}/api/v1/collections/{cid}/sync-requests"),
+        &json!({
+            "preserve_weights": true,
+            "prune_missing": true,
+            "requests": [
+                { "name": "ep-a", "protocol": "http", "method": "GET", "endpoint": format!("{mock}/ok"), "weight": 1 },
+                { "name": "ep-b", "protocol": "http", "method": "GET", "endpoint": format!("{mock}/ok"), "weight": 1 }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(st, reqwest::StatusCode::OK, "{synced2}");
+    assert_eq!(synced2["updated"], 2);
+    assert_eq!(synced2["deleted"], 1);
+    assert_eq!(synced2["requests"][0]["id"], first_id);
+    assert_eq!(synced2["requests"][0]["weight"], 5);
+    assert_ne!(second_id, third_id);
+
+    // 2. Run a dynamic random_walk + weighted_random + poisson + detail_sample_rate simulation,
+    //    hot-patch traffic_shape while running, then verify timeseries records target_qps/target_concurrency.
+    let (st, run) = post_json(
+        &client,
+        &format!("{base}/api/v1/runs"),
+        &json!({
+            "title": "sim-random-walk",
+            "collection_id": cid,
+            "selected_requests": [
+                { "request_id": first_id, "weight": 4 },
+                { "request_id": second_id, "weight": 1 }
+            ],
+            "mode": "once",
+            "model": "open_loop",
+            "qps": 40,
+            "concurrency": 6,
+            "duration_secs": 4,
+            "request_selection": "weighted_random",
+            "detail_sample_rate": 0.5,
+            "traffic_shape": {
+                "mode": "random_walk",
+                "qps_min": 20,
+                "qps_max": 60,
+                "concurrency_min": 2,
+                "concurrency_max": 10,
+                "adjust_interval_secs": 1,
+                "max_step_pct": 50,
+                "spike_prob": 0.1,
+                "arrival": "poisson"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st, reqwest::StatusCode::CREATED, "{run}");
+    let run_id = run["id"].as_str().expect("run_id");
+
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let patch_resp = client
+        .patch(format!("{base}/api/v1/runs/{run_id}/traffic"))
+        .json(&json!({
+            "traffic_shape": {
+                "mode": "random_step",
+                "qps_min": 30,
+                "qps_max": 70,
+                "concurrency_min": 4,
+                "concurrency_max": 12,
+                "adjust_interval_secs": 1,
+                "arrival": "poisson"
+            }
+        }))
+        .send()
+        .await
+        .expect("patch traffic_shape");
+    assert_eq!(patch_resp.status(), reqwest::StatusCode::OK);
+
+    // Wait for completion.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let (_, r) = get_json(&client, &format!("{base}/api/v1/runs/{run_id}")).await;
+        if r["status"] == "finished" {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "run timed out: {r}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    let (_, ts) = get_json(&client, &format!("{base}/api/v1/runs/{run_id}/timeseries")).await;
+    let points = ts["points"].as_array().expect("points");
+    assert!(!points.is_empty(), "expected non-empty timeseries");
+    assert!(
+        points
+            .iter()
+            .any(|s| s["target_qps"].is_number() && s["target_concurrency"].is_number()),
+        "expected target_qps/target_concurrency in timeseries: {points:?}"
+    );
+
+    let _ = shutdown.send(());
+}

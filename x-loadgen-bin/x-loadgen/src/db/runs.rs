@@ -583,6 +583,16 @@ pub struct CreateRunRequest {
     #[serde(default)]
     pub detail_retain_rows: Option<i64>,
     #[serde(default)]
+    pub detail_sample_rate: Option<f64>,
+    #[serde(default)]
+    pub request_selection: Option<String>,
+    #[serde(default)]
+    pub tenant_selection: Option<String>,
+    #[serde(default)]
+    pub traffic_shape: Option<super::profiles::TrafficShapeSpec>,
+    #[serde(default)]
+    pub guard: Option<super::profiles::SafetyGuardSpec>,
+    #[serde(default)]
     pub callbacks: Option<super::callbacks::CallbackRunSpec>,
     #[serde(default)]
     pub assert: Option<crate::run_assert::AssertSpec>,
@@ -614,6 +624,7 @@ impl CreateRunRequest {
     ///
     /// Returns validation error when both `requests` and `duration_secs` are set
     /// simultaneously or when `clear_rounds` is combined with `rounds`.
+    #[allow(clippy::too_many_lines)]
     pub fn apply_to(&self, config: &mut LoadConfig) -> Result<(), StoreError> {
         if self.requests.is_some() && self.duration_secs.is_some() {
             return Err(StoreError::invalid(
@@ -700,6 +711,39 @@ impl CreateRunRequest {
         if let Some(v) = self.detail_retain_rows {
             config.detail_retain_rows = Some(v);
         }
+        if let Some(v) = self.detail_sample_rate {
+            config.detail_sample_rate = Some(v);
+        }
+        if let Some(v) = self
+            .request_selection
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            config.request_selection = Some(v.to_string());
+        }
+        if let Some(v) = self
+            .tenant_selection
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            config.tenant_selection = Some(v.to_string());
+        }
+        if let Some(shape) = self.traffic_shape.as_ref() {
+            config.traffic_shape = if shape.is_empty() {
+                None
+            } else {
+                Some(shape.clone())
+            };
+        }
+        if let Some(guard) = self.guard.as_ref() {
+            config.guard = if guard.is_empty() {
+                None
+            } else {
+                Some(guard.clone())
+            };
+        }
         if let Some(cb) = self.callbacks.as_ref() {
             config.callbacks = if cb.is_empty() {
                 None
@@ -729,6 +773,8 @@ impl CreateRunRequest {
 pub struct TrafficPatch {
     pub qps: Option<u64>,
     pub concurrency: Option<u64>,
+    #[serde(default)]
+    pub traffic_shape: Option<super::profiles::TrafficShapeSpec>,
 }
 
 /// Live control knobs written by `serve` and read by workers.

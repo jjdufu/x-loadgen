@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use rand::RngExt;
 use uuid::Uuid;
 
 use crate::capture::{CAPTURE_VAR_PREFIX, Captures};
@@ -157,10 +158,84 @@ fn find_closing(text: &str, start: usize, closing: &str) -> Option<usize> {
 }
 
 fn is_valid_token_name(name: &str) -> bool {
-    !name.is_empty()
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '$'))
+    if name.is_empty() {
+        return false;
+    }
+    if parse_func_call(name).is_some() {
+        return true;
+    }
+    name.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '$'))
+}
+
+fn parse_func_call(name: &str) -> Option<(&str, &str)> {
+    let open = name.find('(')?;
+    if !name.ends_with(')') {
+        return None;
+    }
+    let fn_name = name[..open].trim();
+    if !matches!(
+        fn_name,
+        "$randomInt" | "$choice" | "$randomHex" | "$randomString"
+    ) {
+        return None;
+    }
+    let args = &name[open + 1..name.len() - 1];
+    Some((fn_name, args))
+}
+
+fn resolve_func_call(fn_name: &str, args: &str) -> Option<String> {
+    let mut rng = rand::rng();
+    match fn_name {
+        "$randomInt" => {
+            let mut parts = args.split(',');
+            let a: i64 = parts.next()?.trim().parse().ok()?;
+            let b: i64 = parts.next()?.trim().parse().ok()?;
+            if parts.next().is_some() {
+                return None;
+            }
+            let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+            Some(rng.random_range(lo..=hi).to_string())
+        }
+        "$choice" => {
+            let choices: Vec<&str> = args
+                .split('|')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if choices.is_empty() {
+                return None;
+            }
+            let idx = rng.random_range(0..choices.len());
+            Some(choices[idx].to_string())
+        }
+        "$randomHex" => {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            let len: usize = args.trim().parse().ok()?;
+            if !(1..=64).contains(&len) {
+                return None;
+            }
+            let mut s = String::with_capacity(len);
+            for _ in 0..len {
+                s.push(HEX[rng.random_range(0..16)] as char);
+            }
+            Some(s)
+        }
+        "$randomString" => {
+            const ALNUM: &[u8; 62] =
+                b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+            let len: usize = args.trim().parse().ok()?;
+            if !(1..=64).contains(&len) {
+                return None;
+            }
+            let mut s = String::with_capacity(len);
+            for _ in 0..len {
+                s.push(ALNUM[rng.random_range(0..ALNUM.len())] as char);
+            }
+            Some(s)
+        }
+        _ => None,
+    }
 }
 
 fn resolve_token(
@@ -168,6 +243,9 @@ fn resolve_token(
     vars: &BTreeMap<String, String>,
     runtime: &RuntimeVars,
 ) -> Option<String> {
+    if let Some((fn_name, args)) = parse_func_call(name) {
+        return resolve_func_call(fn_name, args);
+    }
     if !is_valid_token_name(name) {
         return None;
     }
@@ -263,5 +341,30 @@ mod tests {
             unresolved_tokens("{{captures.job_id}}", &vars, &empty),
             vec!["captures.job_id".to_string()]
         );
+    }
+
+    #[test]
+    fn renders_random_template_functions_and_preserves_invalid() {
+        let vars = BTreeMap::new();
+        let rt = RuntimeVars::for_index(1);
+        for _ in 0..20 {
+            let n: i64 = render_str("{{$randomInt(10, 20)}}", &vars, &rt)
+                .parse()
+                .expect("int");
+            assert!((10..=20).contains(&n), "out of range: {n}");
+            let picked = render_str("{{$choice(alpha|beta|gamma)}}", &vars, &rt);
+            assert!(["alpha", "beta", "gamma"].contains(&picked.as_str()));
+            let hex = render_str("<<$randomHex(16)>>", &vars, &rt);
+            assert_eq!(hex.len(), 16);
+            assert!(hex.chars().all(|c| c.is_ascii_hexdigit()));
+            let alnum = render_str("{{$randomString(12)}}", &vars, &rt);
+            assert_eq!(alnum.len(), 12);
+            assert!(alnum.chars().all(|c| c.is_ascii_alphanumeric()));
+        }
+        assert_eq!(
+            render_str("{{$randomHex(999)}}", &vars, &rt),
+            "{{$randomHex(999)}}"
+        );
+        assert_eq!(render_str("{{$choice()}}", &vars, &rt), "{{$choice()}}");
     }
 }

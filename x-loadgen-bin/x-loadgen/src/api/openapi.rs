@@ -63,6 +63,7 @@ fn expected_router_operations() -> Vec<(&'static str, &'static str)> {
         ("GET", "/api/v1/collections/{id}"),
         ("PUT", "/api/v1/collections/{id}"),
         ("DELETE", "/api/v1/collections/{id}"),
+        ("POST", "/api/v1/collections/{id}/sync-requests"),
         ("POST", "/api/v1/requests"),
         ("GET", "/api/v1/requests/{id}"),
         ("PUT", "/api/v1/requests/{id}"),

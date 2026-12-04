@@ -288,6 +288,50 @@ export interface CallbackRunSpec {
   drain_timeout_secs?: number;
 }
 
+export type SelectionMode =
+  | "weighted_deterministic"
+  | "weighted_random"
+  | "uniform_random"
+  | "round_robin";
+
+export interface TrafficShapeSpec {
+  mode: "fixed" | "random_step" | "random_walk" | string;
+  qps_min?: number | null;
+  qps_max?: number | null;
+  concurrency_min?: number | null;
+  concurrency_max?: number | null;
+  adjust_interval_secs?: number;
+  max_step_pct?: number;
+  spike_prob?: number;
+  arrival?: "uniform" | "poisson" | string;
+  think_time_min_ms?: number | null;
+  think_time_max_ms?: number | null;
+}
+
+export interface SafetyGuardSpec {
+  max_error_rate?: number | null;
+  window_secs?: number;
+  min_samples?: number;
+  stop_on_statuses?: number[];
+  status_threshold?: number;
+  action?: "pause" | "stop" | string;
+}
+
+export interface SyncRequestsInput {
+  requests: RequestDraft[];
+  preserve_weights?: boolean;
+  prune_missing?: boolean;
+}
+
+export interface SyncRequestsResult {
+  collection_id: string;
+  created: number;
+  updated: number;
+  deleted: number;
+  total: number;
+  requests: SavedRequest[];
+}
+
 export interface LoadConfig {
   model: "open_loop" | "closed_loop" | string;
   qps?: number | null;
@@ -310,6 +354,11 @@ export interface LoadConfig {
   expected_reasons: string[];
   detail_retain_days?: number | null;
   detail_retain_rows?: number | null;
+  detail_sample_rate?: number | null;
+  request_selection?: SelectionMode | string | null;
+  tenant_selection?: SelectionMode | string | null;
+  traffic_shape?: TrafficShapeSpec | null;
+  guard?: SafetyGuardSpec | null;
   callbacks?: CallbackRunSpec | null;
 }
 
@@ -367,6 +416,11 @@ export interface CreateRunRequest {
   expected_reasons?: string[] | null;
   detail_retain_days?: number | null;
   detail_retain_rows?: number | null;
+  detail_sample_rate?: number | null;
+  request_selection?: SelectionMode | string | null;
+  tenant_selection?: SelectionMode | string | null;
+  traffic_shape?: TrafficShapeSpec | null;
+  guard?: SafetyGuardSpec | null;
   callbacks?: CallbackRunSpec | null;
   assert?: AssertSpec | null;
 }
@@ -490,6 +544,8 @@ export interface TimePoint {
   request_bytes?: number;
   warmup?: boolean;
   in_flight_max?: number;
+  target_qps?: number | null;
+  target_concurrency?: number | null;
   avg_latency_us?: number | null;
   p50_us?: number | null;
   p90_us?: number | null;

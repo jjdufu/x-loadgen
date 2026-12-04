@@ -23,6 +23,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use rand::RngExt;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
@@ -45,6 +46,27 @@ pub struct LiveTraffic {
     pub concurrency: AtomicU64,
 }
 
+/// Inter-arrival spacing distribution for open-loop pacing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ArrivalMode {
+    /// Constant `1 / rate` spacing.
+    #[default]
+    Uniform,
+    /// Exponential (Poisson process) inter-arrival spacing with mean `1 / rate`.
+    Poisson,
+}
+
+impl ArrivalMode {
+    /// Parse from optional serialized name; defaults to `Uniform`.
+    #[must_use]
+    pub fn from_opt_str(raw: Option<&str>) -> Self {
+        match raw.map(str::trim) {
+            Some("poisson") => Self::Poisson,
+            _ => Self::Uniform,
+        }
+    }
+}
+
 /// Configuration for a single window of load.
 pub struct WindowPlan {
     pub model: EngineModel,
@@ -52,10 +74,13 @@ pub struct WindowPlan {
     pub duration: Option<Duration>,
     pub warmup: Duration,
     pub ramp: Duration,
+    pub arrival: ArrivalMode,
+    pub think_time_ms: Option<(u64, u64)>,
     pub execute: Arc<ExecutePlan>,
 }
 
 /// Dispatch requests until the window is cancelled or exhausted, then drain.
+#[allow(clippy::too_many_lines)]
 pub async fn run_window(
     plan: WindowPlan,
     traffic: Arc<LiveTraffic>,
@@ -67,7 +92,7 @@ pub async fn run_window(
     let started = Instant::now();
     let deadline = plan.duration.map(|d| started + d);
     let mut next_index = 0_u64;
-    let mut pacer = Pacer::new(started, plan.ramp);
+    let mut pacer = Pacer::new(started, plan.ramp, plan.arrival);
     let mut tasks: JoinSet<()> = JoinSet::new();
 
     loop {
@@ -119,8 +144,12 @@ pub async fn run_window(
                     paced_lag = lag;
                 }
             } else {
-                // Paused (qps = 0): restart the schedule when traffic resumes.
+                // Paused (qps = 0): wait briefly until traffic resumes or window ends.
                 pacer.reset();
+                tokio::select! {
+                    () = cancel.cancelled() => break,
+                    () = tokio::time::sleep(Duration::from_millis(100)) => continue,
+                }
             }
         }
 
@@ -158,19 +187,42 @@ pub async fn run_window(
         let exec_plan = Arc::clone(&plan.execute);
         let metrics_task = Arc::clone(&metrics);
         let sink_task = Arc::clone(&sink);
+        let target_qps =
+            (plan.model == EngineModel::OpenLoop).then(|| traffic.qps.load(Ordering::Relaxed));
+        let target_conc = Some(concurrency);
+        let think_range = (plan.model == EngineModel::ClosedLoop)
+            .then_some(plan.think_time_ms)
+            .flatten()
+            .filter(|(_, hi)| *hi > 0);
+        let task_cancel = cancel.clone();
         tasks.spawn(async move {
             // Dropped on completion *and* on panic, so a panicking request
             // can never leave `in_flight` permanently elevated.
             let _guard = guard;
             let mut executed = execute_one(&exec_plan, exec.as_ref(), index).await;
             executed.sample.queue_us = i64::try_from(queue_us).ok();
-            metrics_task.record_with_queue(
+            metrics_task.record_with_queue_and_targets(
                 executed.sample,
                 executed.class,
                 warmup,
                 queue_us.saturating_add(executed.pre_send_wait_us),
+                target_qps,
+                target_conc,
                 sink_task.as_ref(),
             );
+            if let Some((lo, hi)) = think_range {
+                let ms = if hi <= lo {
+                    lo
+                } else {
+                    rand::rng().random_range(lo..=hi)
+                };
+                if ms > 0 {
+                    tokio::select! {
+                        () = task_cancel.cancelled() => {}
+                        () = tokio::time::sleep(Duration::from_millis(ms)) => {}
+                    }
+                }
+            }
         });
     }
 
@@ -215,16 +267,18 @@ async fn wait_for_slot(
 struct Pacer {
     started: Instant,
     ramp: Duration,
+    arrival: ArrivalMode,
     /// Intended send time of the next request; `None` until the first send
     /// (or after a pause), in which case the schedule restarts at "now".
     next: Option<Instant>,
 }
 
 impl Pacer {
-    const fn new(started: Instant, ramp: Duration) -> Self {
+    const fn new(started: Instant, ramp: Duration, arrival: ArrivalMode) -> Self {
         Self {
             started,
             ramp,
+            arrival,
             next: None,
         }
     }
@@ -277,7 +331,16 @@ impl Pacer {
 
     fn after(&self, at: Instant, qps: u64) -> Instant {
         let t0 = at.saturating_duration_since(self.started).as_secs_f64();
-        let t1 = next_send_offset(t0, self.ramp.as_secs_f64(), rate_of(qps));
+        let rate = rate_of(qps);
+        let t1 = match self.arrival {
+            ArrivalMode::Uniform => next_send_offset(t0, self.ramp.as_secs_f64(), rate),
+            ArrivalMode::Poisson => {
+                let base_step = next_send_offset(t0, self.ramp.as_secs_f64(), rate) - t0;
+                let u: f64 = rand::rng().random::<f64>().clamp(1e-9, 1.0 - 1e-9);
+                let exp_mult = (-(1.0 - u).ln()).min(5.0);
+                t0 + base_step * exp_mult
+            }
+        };
         add_secs(self.started, t1)
     }
 }
@@ -351,7 +414,7 @@ mod tests {
     #[test]
     fn skip_stale_counts_missed_sends() {
         let start = Instant::now();
-        let mut pacer = Pacer::new(start, Duration::ZERO);
+        let mut pacer = Pacer::new(start, Duration::ZERO, ArrivalMode::Uniform);
         pacer.due(start);
         // 3 s later at 100 qps: everything older than now-1s (≈200 sends) is dropped.
         let missed = pacer.skip_stale(start + Duration::from_secs(3), 100);
@@ -364,7 +427,7 @@ mod tests {
     #[test]
     fn schedule_is_absolute() {
         let start = Instant::now();
-        let mut pacer = Pacer::new(start, Duration::ZERO);
+        let mut pacer = Pacer::new(start, Duration::ZERO, ArrivalMode::Uniform);
         pacer.due(start);
         for _ in 0..5000 {
             pacer.advance(5000);

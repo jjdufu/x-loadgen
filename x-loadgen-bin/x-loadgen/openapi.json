@@ -676,6 +676,69 @@
         }
       }
     },
+    "/api/v1/collections/{id}/sync-requests": {
+      "post": {
+        "summary": "按名称幂等批量同步集合下的请求（可选保留已调权重与清理多余项）",
+        "tags": [
+          "collections"
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "目标集合唯一 ID"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "requests"
+                ],
+                "properties": {
+                  "requests": {
+                    "type": "array",
+                    "items": {
+                      "type": "object"
+                    }
+                  },
+                  "preserve_weights": {
+                    "type": "boolean",
+                    "default": true
+                  },
+                  "prune_missing": {
+                    "type": "boolean",
+                    "default": false
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "同步结果汇总"
+          },
+          "404": {
+            "description": "目标集合不存在",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/requests": {
       "post": {
         "summary": "在指定集合中新建请求",

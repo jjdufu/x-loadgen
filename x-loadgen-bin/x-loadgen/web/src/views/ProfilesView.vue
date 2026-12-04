@@ -257,6 +257,11 @@ function openEditor(profile: LoadProfile | null): void {
       expected_reasons: cloneJson(profile.expected_reasons ?? []),
       detail_retain_days: profile.detail_retain_days ?? null,
       detail_retain_rows: profile.detail_retain_rows ?? null,
+      detail_sample_rate: profile.detail_sample_rate ?? null,
+      request_selection: profile.request_selection ?? null,
+      tenant_selection: profile.tenant_selection ?? null,
+      traffic_shape: profile.traffic_shape ? cloneJson(profile.traffic_shape) : null,
+      guard: profile.guard ? cloneJson(profile.guard) : null,
       callbacks: profile.callbacks ? cloneJson(profile.callbacks) : null,
     };
     assertSpec.value = profile.assert ? cloneJson(profile.assert) : null;

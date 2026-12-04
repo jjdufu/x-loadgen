@@ -11,6 +11,7 @@ use super::error::ApiError;
 use super::server::{AppState, require_ready_auth};
 use crate::db::collections::{
     self, CollectionInput, CollectionNode, CollectionRecord, RequestDraft, SavedRequest,
+    SyncRequestsInput, SyncRequestsResult,
 };
 
 /// Query parameters for `GET /api/v1/collections/export`.
@@ -144,6 +145,24 @@ pub async fn delete_collection(
     let db = state.lock_db()?;
     collections::delete_collection(&db, &id)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /api/v1/collections/{id}/sync-requests`
+///
+/// # Errors
+///
+/// Returns 400/404, 401/403, or 500 as appropriate.
+pub async fn sync_collection_requests(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(input): Json<SyncRequestsInput>,
+) -> Result<Json<SyncRequestsResult>, ApiError> {
+    require_ready_auth(&state, &headers)?;
+    let db = state.lock_db()?;
+    Ok(Json(collections::sync_collection_requests(
+        &db, &id, &input,
+    )?))
 }
 
 /// `POST /api/v1/requests`

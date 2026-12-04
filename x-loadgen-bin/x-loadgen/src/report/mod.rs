@@ -696,6 +696,8 @@ pub fn ring_slots_to_json_with_samples(
                 "request_bytes": slot.request_bytes,
                 "warmup": slot.warmup,
                 "in_flight_max": slot.in_flight_max,
+                "target_qps": slot.target_qps,
+                "target_concurrency": slot.target_concurrency,
                 "avg_latency_us": avg_us,
                 "p50_us": p50_us,
                 "p90_us": p90_us,

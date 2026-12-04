@@ -216,7 +216,7 @@
           <label class="inline-flex cursor-pointer items-center gap-2.5 text-sm text-foreground">
             <UiSwitch
               :model-value="config.loop_enabled"
-              @update:model-value="(v) => patch({ loop_enabled: v })"
+              @update:model-value="toggleLoopEnabled"
             />
             <span>启用多轮循环压测</span>
           </label>
@@ -270,6 +270,344 @@
               "
             />
           </div>
+        </div>
+      </div>
+    </details>
+
+    <!-- Dynamic Traffic Shaping & Weighted Random Selection -->
+    <details class="group rounded-lg border border-border bg-card">
+      <summary
+        class="flex cursor-pointer items-center justify-between px-4 py-3 text-sm font-medium text-foreground select-none"
+      >
+        <span>随机选路与流量波动</span>
+        <span class="font-mono text-xs text-muted-foreground tabular-nums">
+          {{ simulationSummary }}
+        </span>
+      </summary>
+      <div class="space-y-4 border-t border-border p-4">
+        <div class="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-4">
+          <div class="space-y-1.5">
+            <label class="block text-xs font-medium text-muted-foreground whitespace-nowrap">
+              接口选路
+            </label>
+            <UiSelect
+              :model-value="config.request_selection ?? 'weighted_deterministic'"
+              @update:model-value="(v) => patch({ request_selection: v })"
+            >
+              <option value="weighted_deterministic">确定性加权</option>
+              <option value="weighted_random">随机加权</option>
+              <option value="uniform_random">等权随机</option>
+              <option value="round_robin">顺序轮询</option>
+            </UiSelect>
+          </div>
+
+          <div class="space-y-1.5">
+            <label class="block text-xs font-medium text-muted-foreground whitespace-nowrap">
+              租户选路
+            </label>
+            <UiSelect
+              :model-value="config.tenant_selection ?? 'weighted_deterministic'"
+              @update:model-value="(v) => patch({ tenant_selection: v })"
+            >
+              <option value="weighted_deterministic">确定性加权</option>
+              <option value="weighted_random">随机加权</option>
+              <option value="uniform_random">等权随机</option>
+              <option value="round_robin">顺序轮询</option>
+            </UiSelect>
+          </div>
+
+          <div class="space-y-1.5">
+            <label class="block text-xs font-medium text-muted-foreground whitespace-nowrap">
+              波动模式
+            </label>
+            <UiSelect
+              :model-value="trafficShape.mode"
+              @update:model-value="setTrafficShapeMode"
+            >
+              <option value="fixed">固定流量</option>
+              <option value="random_walk">随机游走</option>
+              <option value="random_step">随机跳变</option>
+            </UiSelect>
+          </div>
+
+          <div class="space-y-1.5">
+            <label class="block text-xs font-medium text-muted-foreground whitespace-nowrap">
+              到达分布
+            </label>
+            <UiSelect
+              :model-value="trafficShape.arrival ?? 'uniform'"
+              @update:model-value="(v) => patchShape({ arrival: v })"
+            >
+              <option value="uniform">均匀节拍</option>
+              <option value="poisson">泊松随机</option>
+            </UiSelect>
+          </div>
+        </div>
+
+        <div
+          v-if="trafficShape.mode !== 'fixed'"
+          class="grid grid-cols-2 gap-4 md:grid-cols-3 lg:grid-cols-4"
+        >
+          <div v-if="config.model === 'open_loop'" class="space-y-1.5">
+            <label class="block text-xs font-medium text-muted-foreground whitespace-nowrap">
+              QPS 下限
+            </label>
+            <UiInput
+              :model-value="trafficShape.qps_min ?? ''"
+              type="number"
+              min="1"
+              mono
+              placeholder="20"
+              @update:model-value="(v) => patchShape({ qps_min: v ? Math.max(1, Number(v)) : null })"
+            />
+          </div>
+          <div v-if="config.model === 'open_loop'" class="space-y-1.5">
+            <label class="block text-xs font-medium text-muted-foreground whitespace-nowrap">
+              QPS 上限
+            </label>
+            <UiInput
+              :model-value="trafficShape.qps_max ?? ''"
+              type="number"
+              min="1"
+              mono
+              placeholder="200"
+              @update:model-value="(v) => patchShape({ qps_max: v ? Math.max(1, Number(v)) : null })"
+            />
+          </div>
+          <div class="space-y-1.5">
+            <label class="block text-xs font-medium text-muted-foreground whitespace-nowrap">
+              并发下限
+            </label>
+            <UiInput
+              :model-value="trafficShape.concurrency_min ?? ''"
+              type="number"
+              min="1"
+              mono
+              placeholder="8"
+              @update:model-value="
+                (v) => patchShape({ concurrency_min: v ? Math.max(1, Number(v)) : null })
+              "
+            />
+          </div>
+          <div class="space-y-1.5">
+            <label class="block text-xs font-medium text-muted-foreground whitespace-nowrap">
+              并发上限
+            </label>
+            <UiInput
+              :model-value="trafficShape.concurrency_max ?? ''"
+              type="number"
+              min="1"
+              mono
+              placeholder="64"
+              @update:model-value="
+                (v) => patchShape({ concurrency_max: v ? Math.max(1, Number(v)) : null })
+              "
+            />
+          </div>
+          <div class="space-y-1.5">
+            <label class="block text-xs font-medium text-muted-foreground whitespace-nowrap">
+              重抽周期 (秒)
+            </label>
+            <UiInput
+              :model-value="trafficShape.adjust_interval_secs ?? 15"
+              type="number"
+              min="1"
+              max="3600"
+              mono
+              placeholder="15"
+              @update:model-value="
+                (v) => patchShape({ adjust_interval_secs: Math.max(1, Number(v) || 15) })
+              "
+            />
+          </div>
+          <div v-if="trafficShape.mode === 'random_walk'" class="space-y-1.5">
+            <label class="block text-xs font-medium text-muted-foreground whitespace-nowrap">
+              单步幅度 (%)
+            </label>
+            <UiInput
+              :model-value="trafficShape.max_step_pct ?? 25"
+              type="number"
+              min="1"
+              max="100"
+              mono
+              placeholder="25"
+              @update:model-value="
+                (v) =>
+                  patchShape({ max_step_pct: Math.min(100, Math.max(1, Number(v) || 25)) })
+              "
+            />
+          </div>
+          <div class="space-y-1.5">
+            <label class="block text-xs font-medium text-muted-foreground whitespace-nowrap">
+              突发概率 (0–1)
+            </label>
+            <UiInput
+              :model-value="trafficShape.spike_prob ?? 0"
+              type="number"
+              min="0"
+              max="1"
+              step="0.05"
+              mono
+              placeholder="0.05"
+              @update:model-value="
+                (v) =>
+                  patchShape({ spike_prob: Math.min(1, Math.max(0, Number(v) || 0)) })
+              "
+            />
+          </div>
+        </div>
+
+        <div
+          v-if="config.model === 'closed_loop'"
+          class="grid grid-cols-2 gap-4 md:grid-cols-4"
+        >
+          <div class="space-y-1.5">
+            <label class="block text-xs font-medium text-muted-foreground whitespace-nowrap">
+              思考下限 (ms)
+            </label>
+            <UiInput
+              :model-value="trafficShape.think_time_min_ms ?? ''"
+              type="number"
+              min="0"
+              max="60000"
+              mono
+              placeholder="20"
+              @update:model-value="
+                (v) => patchShape({ think_time_min_ms: v !== '' ? Math.max(0, Number(v)) : null })
+              "
+            />
+          </div>
+          <div class="space-y-1.5">
+            <label class="block text-xs font-medium text-muted-foreground whitespace-nowrap">
+              思考上限 (ms)
+            </label>
+            <UiInput
+              :model-value="trafficShape.think_time_max_ms ?? ''"
+              type="number"
+              min="0"
+              max="60000"
+              mono
+              placeholder="200"
+              @update:model-value="
+                (v) => patchShape({ think_time_max_ms: v !== '' ? Math.max(0, Number(v)) : null })
+              "
+            />
+          </div>
+        </div>
+      </div>
+    </details>
+
+    <!-- Long-Run Guard & Detail Sampling -->
+    <details class="group rounded-lg border border-border bg-card">
+      <summary
+        class="flex cursor-pointer items-center justify-between px-4 py-3 text-sm font-medium text-foreground select-none"
+      >
+        <span>长跑采样与熔断保护</span>
+        <span class="font-mono text-xs text-muted-foreground tabular-nums">
+          {{ guardSummary }}
+        </span>
+      </summary>
+      <div class="grid grid-cols-2 gap-4 border-t border-border p-4 md:grid-cols-3">
+        <div class="space-y-1.5">
+          <label class="block text-xs font-medium text-muted-foreground whitespace-nowrap">
+            成功采样率 (0–1)
+          </label>
+          <UiInput
+            :model-value="config.detail_sample_rate ?? ''"
+            type="number"
+            min="0.01"
+            max="1"
+            step="0.05"
+            mono
+            placeholder="1.0"
+            @update:model-value="
+              (v) =>
+                patch({
+                  detail_sample_rate: v
+                    ? Math.min(1, Math.max(0.001, Number(v)))
+                    : null,
+                })
+            "
+          />
+        </div>
+        <div class="space-y-1.5">
+          <label class="block text-xs font-medium text-muted-foreground whitespace-nowrap">
+            明细保留上限
+          </label>
+          <UiInput
+            :model-value="config.detail_retain_rows ?? ''"
+            type="number"
+            min="1"
+            mono
+            placeholder="200000"
+            @update:model-value="
+              (v) =>
+                patch({
+                  detail_retain_rows: v ? Math.max(1, Number(v)) : null,
+                })
+            "
+          />
+        </div>
+        <div class="space-y-1.5">
+          <label class="block text-xs font-medium text-muted-foreground whitespace-nowrap">
+            熔断错误率 (0–1)
+          </label>
+          <UiInput
+            :model-value="config.guard?.max_error_rate ?? ''"
+            type="number"
+            min="0.01"
+            max="1"
+            step="0.05"
+            mono
+            placeholder="0.2"
+            @update:model-value="
+              (v) =>
+                patchGuard({
+                  max_error_rate: v
+                    ? Math.min(1, Math.max(0.001, Number(v)))
+                    : null,
+                })
+            "
+          />
+        </div>
+        <div class="space-y-1.5">
+          <label class="block text-xs font-medium text-muted-foreground whitespace-nowrap">
+            状态码触发
+          </label>
+          <UiInput
+            :model-value="guardStatusesText"
+            mono
+            placeholder="402, 503"
+            @update:model-value="updateGuardStatuses"
+          />
+        </div>
+        <div class="space-y-1.5">
+          <label class="block text-xs font-medium text-muted-foreground whitespace-nowrap">
+            监控窗口 (秒)
+          </label>
+          <UiInput
+            :model-value="config.guard?.window_secs ?? 30"
+            type="number"
+            min="5"
+            max="3600"
+            mono
+            placeholder="30"
+            @update:model-value="
+              (v) => patchGuard({ window_secs: Math.max(5, Number(v) || 30) })
+            "
+          />
+        </div>
+        <div class="space-y-1.5">
+          <label class="block text-xs font-medium text-muted-foreground whitespace-nowrap">
+            熔断动作
+          </label>
+          <UiSelect
+            :model-value="config.guard?.action ?? 'pause'"
+            @update:model-value="(v) => patchGuard({ action: v })"
+          >
+            <option value="pause">暂停发压</option>
+            <option value="stop">停止任务</option>
+          </UiSelect>
         </div>
       </div>
     </details>
@@ -507,6 +845,8 @@ import type {
   AssertSpec,
   CallbackEndpointView,
   LoadConfig,
+  SafetyGuardSpec,
+  TrafficShapeSpec,
 } from "../../api/types";
 import UiInput from "../ui/UiInput.vue";
 import UiSelect from "../ui/UiSelect.vue";
@@ -594,6 +934,115 @@ const budgetKind = computed<"duration" | "requests">(() =>
     ? "requests"
     : "duration",
 );
+
+const trafficShape = computed<TrafficShapeSpec>(
+  () =>
+    config.value.traffic_shape ?? {
+      mode: "fixed",
+      qps_min: null,
+      qps_max: null,
+      concurrency_min: null,
+      concurrency_max: null,
+      adjust_interval_secs: 15,
+      max_step_pct: 25,
+      spike_prob: 0,
+      arrival: "uniform",
+      think_time_min_ms: null,
+      think_time_max_ms: null,
+    },
+);
+
+const simulationSummary = computed(() => {
+  const mode = trafficShape.value.mode;
+  const parts: string[] = [];
+  if (mode === "random_walk") parts.push("随机游走");
+  else if (mode === "random_step") parts.push("随机跳变");
+  else parts.push("固定");
+  if (trafficShape.value.arrival === "poisson") parts.push("泊松");
+  if (config.value.request_selection && config.value.request_selection !== "weighted_deterministic") {
+    parts.push(config.value.request_selection === "weighted_random" ? "随机加权" : config.value.request_selection === "uniform_random" ? "等权随机" : "轮询");
+  }
+  return parts.join(" · ");
+});
+
+const guardSummary = computed(() => {
+  const parts: string[] = [];
+  if (config.value.detail_sample_rate && config.value.detail_sample_rate < 1) {
+    parts.push(`采样 ${Math.round(config.value.detail_sample_rate * 100)}%`);
+  }
+  if (config.value.guard?.max_error_rate || (config.value.guard?.stop_on_statuses?.length ?? 0) > 0) {
+    parts.push(config.value.guard?.action === "stop" ? "熔断停止" : "熔断暂停");
+  }
+  return parts.length ? parts.join(" · ") : "默认";
+});
+
+const guardStatusesText = computed(() =>
+  (config.value.guard?.stop_on_statuses ?? []).join(", "),
+);
+
+function toggleLoopEnabled(enabled: boolean): void {
+  const updates: Partial<LoadConfig> = { loop_enabled: enabled };
+  if (enabled && !config.value.detail_retain_rows) {
+    updates.detail_retain_rows = 200_000;
+  }
+  patch(updates);
+}
+
+function patchShape(partial: Partial<TrafficShapeSpec>): void {
+  const next: TrafficShapeSpec = { ...trafficShape.value, ...partial };
+  const isEmpty =
+    next.mode === "fixed" &&
+    (next.arrival ?? "uniform") === "uniform" &&
+    next.think_time_min_ms == null &&
+    next.think_time_max_ms == null;
+  patch({ traffic_shape: isEmpty ? null : next });
+}
+
+function setTrafficShapeMode(mode: string): void {
+  if (mode === "fixed") {
+    patchShape({ mode: "fixed" });
+    return;
+  }
+  const baseQps = config.value.qps ?? 50;
+  const baseConc = config.value.concurrency || 16;
+  patchShape({
+    mode,
+    qps_min:
+      config.value.model === "open_loop"
+        ? (trafficShape.value.qps_min ?? Math.max(1, Math.round(baseQps * 0.5)))
+        : null,
+    qps_max:
+      config.value.model === "open_loop"
+        ? (trafficShape.value.qps_max ?? Math.max(baseQps, Math.round(baseQps * 1.5)))
+        : null,
+    concurrency_min:
+      trafficShape.value.concurrency_min ?? Math.max(1, Math.round(baseConc * 0.5)),
+    concurrency_max:
+      trafficShape.value.concurrency_max ?? Math.max(baseConc, Math.round(baseConc * 2)),
+  });
+}
+
+function patchGuard(partial: Partial<SafetyGuardSpec>): void {
+  const next: SafetyGuardSpec = {
+    window_secs: 30,
+    min_samples: 20,
+    status_threshold: 10,
+    action: "pause",
+    ...(config.value.guard ?? {}),
+    ...partial,
+  };
+  const empty =
+    !next.max_error_rate && (!next.stop_on_statuses || next.stop_on_statuses.length === 0);
+  patch({ guard: empty ? null : next });
+}
+
+function updateGuardStatuses(raw: string): void {
+  const codes = raw
+    .split(/[\s,，]+/)
+    .map((s) => Number(s.trim()))
+    .filter((n) => Number.isInteger(n) && n >= 100 && n <= 599);
+  patchGuard({ stop_on_statuses: codes });
+}
 
 function patch(partial: Partial<LoadConfig>): void {
   emit("update:modelValue", { ...config.value, ...partial });

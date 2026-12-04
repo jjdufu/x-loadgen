@@ -599,8 +599,8 @@ fn select_collection_requests<'a>(
     let by_id: HashMap<&str, &SavedRequest> = all.iter().map(|r| (r.id.as_str(), r)).collect();
     let mut out = Vec::with_capacity(items.len());
     for sel in items {
-        if sel.weight <= 0 {
-            return Err(StoreError::invalid("selected request weight must be > 0"));
+        if sel.weight < 0 {
+            return Err(StoreError::invalid("selected request weight must be >= 0"));
         }
         let req = by_id.get(sel.request_id.trim()).copied().ok_or_else(|| {
             StoreError::invalid(format!(
@@ -608,7 +608,15 @@ fn select_collection_requests<'a>(
                 sel.request_id
             ))
         })?;
+        if sel.weight == 0 {
+            continue;
+        }
         out.push((req, sel.weight));
+    }
+    if out.is_empty() {
+        return Err(StoreError::invalid(
+            "at least one selected request must have weight > 0",
+        ));
     }
     Ok(out)
 }

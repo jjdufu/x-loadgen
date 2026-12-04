@@ -105,6 +105,15 @@
             参与压测的接口与权重 ({{ enabledCount }}/{{ collectionRows.length }})
           </span>
           <div class="flex items-center gap-1.5">
+            <UiButton variant="ghost" size="xs" @click="applyWeightPreset('equal')">
+              均分
+            </UiButton>
+            <UiButton variant="ghost" size="xs" @click="applyWeightPreset('pareto')">
+              二八
+            </UiButton>
+            <UiButton variant="ghost" size="xs" @click="applyWeightPreset('random')">
+              随机
+            </UiButton>
             <UiButton variant="ghost" size="xs" @click="toggleAll(true)">
               全选
             </UiButton>
@@ -183,7 +192,7 @@
 
       <p
         v-if="launchBlockReason"
-        role="alert"
+        :role="isWindowFocused ? 'alert' : 'status'"
         class="rounded-lg border border-rose-300 bg-rose-50 px-3.5 py-2 text-xs text-rose-700 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-300"
       >
         {{ launchBlockReason }}
@@ -223,6 +232,7 @@
 
 <script setup lang="ts">
 import { computed, ref, useId, watch } from "vue";
+import { isWindowFocused } from "../../modules/activity";
 import { useRouter } from "vue-router";
 import { Play } from "lucide-vue-next";
 import { api } from "../../api/workspace";
@@ -378,6 +388,25 @@ function toggleAll(on: boolean): void {
   }
 }
 
+function applyWeightPreset(preset: "equal" | "pareto" | "random"): void {
+  const enabled = collectionRows.value.filter((r) => r.enabled);
+  if (enabled.length === 0) return;
+  if (preset === "equal") {
+    for (const row of enabled) row.weight = 1;
+    return;
+  }
+  if (preset === "pareto") {
+    const hotCount = Math.max(1, Math.ceil(enabled.length * 0.2));
+    enabled.forEach((row, idx) => {
+      row.weight = idx < hotCount ? 8 : 1;
+    });
+    return;
+  }
+  for (const row of enabled) {
+    row.weight = Math.floor(Math.random() * 10) + 1;
+  }
+}
+
 function applyProfilePreset(profileId: string): void {
   selectedProfileId.value = profileId;
   if (!profileId) return;
@@ -405,6 +434,11 @@ function applyProfilePreset(profileId: string): void {
     expected_reasons: cloneJson(found.expected_reasons ?? []),
     detail_retain_days: found.detail_retain_days ?? null,
     detail_retain_rows: found.detail_retain_rows ?? null,
+    detail_sample_rate: found.detail_sample_rate ?? null,
+    request_selection: found.request_selection ?? null,
+    tenant_selection: found.tenant_selection ?? null,
+    traffic_shape: found.traffic_shape ? cloneJson(found.traffic_shape) : null,
+    guard: found.guard ? cloneJson(found.guard) : null,
     callbacks: found.callbacks ? cloneJson(found.callbacks) : null,
   };
   assertSpec.value = found.assert ? cloneJson(found.assert) : null;
@@ -439,6 +473,13 @@ async function launchRun(): Promise<void> {
     clear_rounds: cfg.loop_enabled && !cfg.rounds ? true : null,
     loop_interval_secs: cfg.loop_interval_secs,
     expected_reasons: cfg.expected_reasons,
+    detail_retain_days: cfg.detail_retain_days ?? null,
+    detail_retain_rows: cfg.detail_retain_rows ?? null,
+    detail_sample_rate: cfg.detail_sample_rate ?? null,
+    request_selection: cfg.request_selection ?? null,
+    tenant_selection: cfg.tenant_selection ?? null,
+    traffic_shape: cfg.traffic_shape ?? null,
+    guard: cfg.guard ?? null,
     callbacks:
       cfg.callbacks && cfg.callbacks.endpoint_ids.length > 0
         ? cfg.callbacks

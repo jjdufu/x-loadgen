@@ -169,7 +169,7 @@ pub fn unix_now_ms() -> Result<u64, SystemTimeError> {
 }
 
 /// Create the schema on an empty file, accept the current version, apply
-/// supported lossless incremental upgrades (`central v5 -> v6`), and refuse
+/// supported lossless incremental upgrades (`central v5 -> v6 -> v7`), and refuse
 /// unsupported versions with instructions.
 fn ensure_schema(
     conn: &Connection,
@@ -178,7 +178,7 @@ fn ensure_schema(
     expected: i32,
     data_dir: &str,
 ) -> Result<()> {
-    let version = user_version(conn)?;
+    let mut version = user_version(conn)?;
     if version == 0 {
         conn.execute_batch(ddl)
             .with_context(|| format!("apply {kind} schema v{expected}"))?;
@@ -189,8 +189,15 @@ fn ensure_schema(
     if version == expected {
         return Ok(());
     }
-    if kind == "central" && version == 5 && expected == 6 {
+    if kind == "central" && version == 5 && expected >= 6 {
         migrate_central_v5_to_v6(conn).context("migrate central database schema v5 -> v6")?;
+        version = 6;
+    }
+    if kind == "central" && version == 6 && expected == 7 {
+        migrate_central_v6_to_v7(conn).context("migrate central database schema v6 -> v7")?;
+        return Ok(());
+    }
+    if version == expected {
         return Ok(());
     }
     bail!(
@@ -198,6 +205,30 @@ fn ensure_schema(
          stop x-loadgen, clear the data directory {data_dir}, start again \
          and set the admin password on first login"
     )
+}
+
+fn migrate_central_v6_to_v7(conn: &Connection) -> Result<()> {
+    let has_simulation_col: bool = {
+        let mut stmt = conn.prepare("PRAGMA table_info(load_profiles)")?;
+        let cols: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        cols.iter().any(|c| c == "simulation_json")
+    };
+    let tx = conn
+        .unchecked_transaction()
+        .context("begin v6 -> v7 migration transaction")?;
+    if !has_simulation_col {
+        tx.execute(
+            "ALTER TABLE load_profiles ADD COLUMN simulation_json TEXT",
+            [],
+        )
+        .context("add simulation_json to load_profiles")?;
+    }
+    tx.pragma_update(None, "user_version", 7)
+        .context("set central user_version=7")?;
+    tx.commit().context("commit v6 -> v7 migration")?;
+    Ok(())
 }
 
 fn migrate_central_v5_to_v6(conn: &Connection) -> Result<()> {
@@ -342,7 +373,7 @@ mod tests {
         let err = open_central(&paths).expect_err("v2 central database is refused");
         let text = format!("{err:#}");
         assert!(text.contains("schema v2"), "{text}");
-        assert!(text.contains("needs v6"), "{text}");
+        assert!(text.contains("needs v7"), "{text}");
         assert!(text.contains("clear the data directory"), "{text}");
         assert!(text.contains(&dir.path.display().to_string()), "{text}");
 
@@ -437,11 +468,11 @@ mod tests {
             .expect("seed v5");
             v5.pragma_update(None, "user_version", 5).expect("v5");
         }
-        let conn = open_central(&paths).expect("migrate v5 -> v6");
+        let conn = open_central(&paths).expect("migrate v5 -> v7");
         let ver: i32 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .expect("ver");
-        assert_eq!(ver, 6);
+        assert_eq!(ver, 7);
         let hash: String = conn
             .query_row(
                 "SELECT password_hash FROM auth_state WHERE id = 1",

@@ -22,8 +22,8 @@ use crate::engine::cluster::{
 use crate::engine::snapshot::RunSnapshot;
 use crate::engine::supervisor::build_plan_from_snapshot;
 use crate::engine::{
-    CounterSnapshot, EngineConfig, EngineHandle, EngineModel, ExecutePlan, HttpExecutor,
-    LiveTraffic,
+    ArrivalMode, CounterSnapshot, EngineConfig, EngineHandle, EngineModel, ExecutePlan,
+    HttpExecutor, LiveTraffic, SamplingSink,
 };
 use crate::log;
 
@@ -141,7 +141,15 @@ fn prepare_worker(paths: &DataPaths, args: &WorkerArgs) -> Result<WorkerWindow> 
     }
 
     let writer = DetailWriter::start(paths, run_id, worker_index, WriterConfig::default())?;
-    let sink = Some(Arc::new(writer.handle()) as Arc<dyn crate::engine::SampleSink>);
+    let raw_sink: Arc<dyn crate::engine::SampleSink> = Arc::new(writer.handle());
+    let sink: Option<Arc<dyn crate::engine::SampleSink>> = if let Some(rate) =
+        snapshot.template.detail_sample_rate
+        && rate < 1.0
+    {
+        Some(Arc::new(SamplingSink::new(raw_sink, rate)))
+    } else {
+        Some(raw_sink)
+    };
     let (total_qps, total_conc) = traffic_from_record(&snapshot, &record_now(paths, run_id)?);
     // `current_qps` / `current_concurrency` are always run-wide totals
     // (`per_process` was already multiplied out by `effective_total_*`), so
@@ -603,6 +611,16 @@ fn worker_window_config(
     } else {
         EngineModel::OpenLoop
     };
+    let arrival =
+        ArrivalMode::from_opt_str(template.traffic_shape.as_ref().map(|s| s.arrival.as_str()));
+    let think_time_ms = template.traffic_shape.as_ref().and_then(|s| {
+        match (s.think_time_min_ms, s.think_time_max_ms) {
+            (Some(lo), Some(hi)) => Some((as_u64(lo), as_u64(hi))),
+            (Some(lo), None) => Some((as_u64(lo), as_u64(lo))),
+            (None, Some(hi)) => Some((0, as_u64(hi))),
+            (None, None) => None,
+        }
+    });
     EngineConfig {
         model,
         qps: Some(traffic.qps.load(Ordering::Relaxed)),
@@ -615,6 +633,8 @@ fn worker_window_config(
         warmup: Duration::from_secs(as_u64(template.warmup_secs)).saturating_sub(partial_elapsed),
         ramp: Duration::from_secs(as_u64(template.ramp_secs)).saturating_sub(partial_elapsed),
         timeout: Duration::from_secs(as_u64(template.timeout_secs).max(1)),
+        arrival,
+        think_time_ms,
         plan: Arc::clone(plan),
     }
 }

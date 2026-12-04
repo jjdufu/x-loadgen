@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use rand::RngExt;
 use reqwest::header::HeaderMap;
 use reqwest::{Client, Method};
 use serde_json::Value;
@@ -213,6 +214,33 @@ pub struct Weighted<T> {
     pub value: T,
 }
 
+/// Strategy for choosing the next request or tenant from a weighted pool.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SelectionMode {
+    /// Deterministic weighted hash over request index (reproducible regression).
+    #[default]
+    WeightedDeterministic,
+    /// True random weighted draw using thread RNG.
+    WeightedRandom,
+    /// True uniform random draw ignoring individual weights.
+    UniformRandom,
+    /// Cyclic sequential order.
+    RoundRobin,
+}
+
+impl SelectionMode {
+    /// Parse from optional serialized name; unknown/missing falls back to `WeightedDeterministic`.
+    #[must_use]
+    pub fn from_opt_str(raw: Option<&str>) -> Self {
+        match raw.map(str::trim) {
+            Some("weighted_random") => Self::WeightedRandom,
+            Some("uniform_random") => Self::UniformRandom,
+            Some("round_robin") => Self::RoundRobin,
+            _ => Self::WeightedDeterministic,
+        }
+    }
+}
+
 /// Pick an item using [`mix_request_seed`].
 #[must_use]
 pub fn pick_weighted<T>(seed: u64, items: &[Weighted<T>]) -> Option<&T> {
@@ -222,6 +250,46 @@ pub fn pick_weighted<T>(seed: u64, items: &[Weighted<T>]) -> Option<&T> {
     let weights: Vec<u64> = items.iter().map(|item| item.weight.max(1)).collect();
     let index = mix_request_seed(seed, &weights);
     items.get(index).map(|item| &item.value)
+}
+
+/// Pick an item from `items` according to [`SelectionMode`].
+#[must_use]
+pub fn pick_with_mode<T>(seed: u64, items: &[Weighted<T>], mode: SelectionMode) -> Option<&T> {
+    if items.is_empty() {
+        return None;
+    }
+    if items.len() == 1 {
+        return Some(&items[0].value);
+    }
+    match mode {
+        SelectionMode::WeightedDeterministic => pick_weighted(seed, items),
+        SelectionMode::UniformRandom => {
+            let idx = rand::rng().random_range(0..items.len());
+            items.get(idx).map(|item| &item.value)
+        }
+        SelectionMode::RoundRobin => {
+            let idx = usize::try_from(seed % (items.len() as u64)).unwrap_or(0);
+            items.get(idx).map(|item| &item.value)
+        }
+        SelectionMode::WeightedRandom => {
+            let total: u64 = items
+                .iter()
+                .map(|i| i.weight.max(1))
+                .fold(0_u64, u64::saturating_add);
+            if total == 0 {
+                return Some(&items[0].value);
+            }
+            let r = rand::rng().random_range(0..total);
+            let mut acc = 0_u64;
+            for item in items {
+                acc = acc.saturating_add(item.weight.max(1));
+                if r < acc {
+                    return Some(&item.value);
+                }
+            }
+            items.last().map(|item| &item.value)
+        }
+    }
 }
 
 /// Executor built from a [`crate::engine::RunSnapshot`].

@@ -107,6 +107,15 @@ pub struct RingSlot {
     /// When true, this second fell in the warmup period.
     #[serde(default)]
     pub warmup: bool,
+    /// Configured target QPS during this second (for charting dynamic shapes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_qps: Option<u64>,
+    /// Configured target concurrency during this second (for charting dynamic shapes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_concurrency: Option<u64>,
+    /// Per-HTTP-status counts observed in this second (used by safety guard).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub status_counts: std::collections::BTreeMap<u16, u64>,
 }
 
 impl RingSlot {
@@ -244,15 +253,30 @@ impl Metrics {
     /// counted but not added to the histogram, so they cannot drag p50 down.
     pub fn record_with_queue(
         &self,
-        mut sample: Sample,
+        sample: Sample,
         class: OutcomeClass,
         warmup: bool,
         queue_us: u64,
         sink: &dyn SampleSink,
     ) {
+        self.record_with_queue_and_targets(sample, class, warmup, queue_us, None, None, sink);
+    }
+
+    /// Record a sample with coordinated-omission queue delay and optional current target traffic.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_with_queue_and_targets(
+        &self,
+        mut sample: Sample,
+        class: OutcomeClass,
+        warmup: bool,
+        queue_us: u64,
+        target_qps: Option<u64>,
+        target_concurrency: Option<u64>,
+        sink: &dyn SampleSink,
+    ) {
         sample.warmup = warmup;
         if warmup {
-            self.touch_ring(&sample, class, true);
+            self.touch_ring(&sample, class, true, target_qps, target_concurrency);
         } else {
             self.samples.fetch_add(1, Ordering::Relaxed);
             match class {
@@ -290,7 +314,7 @@ impl Metrics {
             {
                 self.bytes.fetch_add(bytes, Ordering::Relaxed);
             }
-            self.touch_ring(&sample, class, false);
+            self.touch_ring(&sample, class, false, target_qps, target_concurrency);
         }
         if !sink.try_send(sample) {
             self.dropped_details.fetch_add(1, Ordering::Relaxed);
@@ -494,7 +518,14 @@ impl Metrics {
         hist.reset();
     }
 
-    fn touch_ring(&self, sample: &Sample, class: OutcomeClass, warmup: bool) {
+    fn touch_ring(
+        &self,
+        sample: &Sample,
+        class: OutcomeClass,
+        warmup: bool,
+        target_qps: Option<u64>,
+        target_concurrency: Option<u64>,
+    ) {
         let unix_sec = u64::try_from((sample.end_unix_ms / 1000).max(0)).unwrap_or(0);
         if unix_sec == 0 {
             return;
@@ -511,19 +542,16 @@ impl Metrics {
             *slot = RingSlot {
                 unix_sec,
                 warmup,
-                samples: 0,
-                success: 0,
-                failure: 0,
-                expected: 0,
-                bytes: 0,
-                request_bytes: 0,
-                latency_count: 0,
-                latency_sum_us: 0,
-                latency_min_us: 0,
-                latency_max_us: 0,
-                in_flight_max: 0,
-                latency_buckets: Vec::new(),
+                target_qps,
+                target_concurrency,
+                ..RingSlot::default()
             };
+        }
+        if target_qps.is_some() {
+            slot.target_qps = target_qps;
+        }
+        if target_concurrency.is_some() {
+            slot.target_concurrency = target_concurrency;
         }
         slot.in_flight_max = slot.in_flight_max.max(in_flight);
         if !warmup {
@@ -532,6 +560,11 @@ impl Metrics {
                 OutcomeClass::Success => slot.success = slot.success.saturating_add(1),
                 OutcomeClass::Failure => slot.failure = slot.failure.saturating_add(1),
                 OutcomeClass::Expected => slot.expected = slot.expected.saturating_add(1),
+            }
+            if let Some(code) = sample.http_status
+                && let Ok(code_u16) = u16::try_from(code)
+            {
+                *slot.status_counts.entry(code_u16).or_insert(0) += 1;
             }
             if let Some(bytes) = sample.response_bytes
                 && let Ok(bytes) = u64::try_from(bytes.max(0))
@@ -569,6 +602,36 @@ impl Metrics {
 pub trait SampleSink: Send + Sync {
     /// Enqueue without waiting. Returns `false` if the sample was dropped.
     fn try_send(&self, sample: Sample) -> bool;
+}
+
+/// Wrapper around a [`SampleSink`] that always persists failures and samples
+/// successful/expected detail rows at `sample_rate` (`(0.0, 1.0]`).
+pub struct SamplingSink {
+    inner: std::sync::Arc<dyn SampleSink>,
+    sample_rate: f64,
+}
+
+impl SamplingSink {
+    /// Wrap `inner`. Rates `>= 1.0` forward every sample.
+    #[must_use]
+    pub fn new(inner: std::sync::Arc<dyn SampleSink>, sample_rate: f64) -> Self {
+        Self { inner, sample_rate }
+    }
+}
+
+impl SampleSink for SamplingSink {
+    fn try_send(&self, sample: Sample) -> bool {
+        if self.sample_rate >= 1.0 || (!sample.success && !sample.expected) {
+            return self.inner.try_send(sample);
+        }
+        let draw: f64 = rand::RngExt::random(&mut rand::rng());
+        if draw < self.sample_rate {
+            self.inner.try_send(sample)
+        } else {
+            // Intentionally sampled out (not a back-pressure drop).
+            true
+        }
+    }
 }
 
 impl SampleSink for crate::db::DetailWriter {
@@ -636,6 +699,15 @@ fn merge_ring_slot_into(target: &mut RingSlot, incoming: &RingSlot) {
         }
     }
     target.warmup |= incoming.warmup;
+    if let Some(q) = incoming.target_qps {
+        target.target_qps = Some(target.target_qps.unwrap_or(0).saturating_add(q));
+    }
+    if let Some(c) = incoming.target_concurrency {
+        target.target_concurrency = Some(target.target_concurrency.unwrap_or(0).saturating_add(c));
+    }
+    for (&code, &cnt) in &incoming.status_counts {
+        *target.status_counts.entry(code).or_insert(0) += cnt;
+    }
 }
 
 /// Current Unix time in milliseconds, or `0` if the clock is before the epoch.

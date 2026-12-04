@@ -3,7 +3,9 @@
 use crate::capture;
 use crate::db::Sample;
 use crate::engine::metrics::OutcomeClass;
-use crate::engine::transport::{ExecOutcome, RequestCtx, RequestExecutor, Weighted, pick_weighted};
+use crate::engine::transport::{
+    ExecOutcome, RequestCtx, RequestExecutor, SelectionMode, Weighted, pick_with_mode,
+};
 
 /// Static description of a request item used when recording a sample.
 #[derive(Debug, Clone)]
@@ -24,6 +26,8 @@ pub struct ExecutePlan {
     pub products: Vec<Weighted<ProductChoice>>,
     pub tenants: Vec<Weighted<TenantChoice>>,
     pub expected_reasons: Vec<String>,
+    pub request_selection: SelectionMode,
+    pub tenant_selection: SelectionMode,
 }
 
 /// Outcome of [`execute_one`] ready to be recorded.
@@ -40,14 +44,18 @@ pub async fn execute_one(
     executor: &dyn RequestExecutor,
     index: u64,
 ) -> Executed {
-    let product = pick_weighted(index, &plan.products)
+    let product = pick_with_mode(index, &plan.products, plan.request_selection)
         .cloned()
         .unwrap_or(ProductChoice {
             request_key: "default".into(),
             product_id: "default".into(),
             product_name: None,
         });
-    let tenant_name = pick_weighted(index.wrapping_mul(0x9E37_79B9_7F4A_7C15), &plan.tenants)
+    let tenant_seed = match plan.tenant_selection {
+        SelectionMode::RoundRobin => index,
+        _ => index.wrapping_mul(0x9E37_79B9_7F4A_7C15),
+    };
+    let tenant_name = pick_with_mode(tenant_seed, &plan.tenants, plan.tenant_selection)
         .map(|tenant| tenant.name.clone());
     let ctx = RequestCtx {
         index,

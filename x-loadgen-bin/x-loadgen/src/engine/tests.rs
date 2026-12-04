@@ -133,6 +133,8 @@ fn plan() -> Arc<ExecutePlan> {
             value: TenantChoice { name: "t".into() },
         }],
         expected_reasons: Vec::new(),
+        request_selection: super::SelectionMode::WeightedDeterministic,
+        tenant_selection: super::SelectionMode::WeightedDeterministic,
     })
 }
 
@@ -147,6 +149,8 @@ fn config(requests: u64, concurrency: u64, delay_unused: Duration) -> EngineConf
         warmup: Duration::ZERO,
         ramp: Duration::ZERO,
         timeout: Duration::from_secs(10),
+        arrival: super::ArrivalMode::Uniform,
+        think_time_ms: None,
         plan: plan(),
     }
 }
@@ -364,6 +368,8 @@ async fn two_engines_do_not_share_metrics_or_queues() {
         }],
         tenants: vec![],
         expected_reasons: Vec::new(),
+        request_selection: super::SelectionMode::WeightedDeterministic,
+        tenant_selection: super::SelectionMode::WeightedDeterministic,
     });
     let right = EngineHandle::start(right_cfg, right_exec, right_sink.clone()).expect("right");
     let left_snap = left.join().await.expect("left join");

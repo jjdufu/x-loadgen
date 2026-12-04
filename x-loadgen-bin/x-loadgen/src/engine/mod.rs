@@ -26,9 +26,9 @@ pub use execute::{ExecutePlan, ProductChoice, TenantChoice};
 pub use limits::{TrafficShare, check_caps, sum_traffic};
 pub use metrics::{
     CounterSnapshot, LatencyStats, Metrics, OutcomeClass, RING_CAPACITY, RingSlot, SampleSink,
-    merge_timeseries_slots, new_latency_histogram, unix_now_ms,
+    SamplingSink, merge_timeseries_slots, new_latency_histogram, unix_now_ms,
 };
-pub use scheduler::{LiveTraffic, MAX_SCHEDULE_LAG, WindowPlan, run_window};
+pub use scheduler::{ArrivalMode, LiveTraffic, MAX_SCHEDULE_LAG, WindowPlan, run_window};
 pub use snapshot::{
     ExecutionRequest, ExecutionTarget, RunSnapshot, RunSourceMeta, compile_run_snapshot,
     compile_single_request_target,
@@ -36,8 +36,8 @@ pub use snapshot::{
 pub use supervisor::{StopKind, Supervisor, build_plan_from_snapshot};
 pub use token::{CachedToken, RefreshFn, TokenBroker, TokenError, box_refresh};
 pub use transport::{
-    ExecOutcome, HttpExecutor, RequestCtx, RequestExecutor, Weighted, mix_request_seed,
-    pick_weighted,
+    ExecOutcome, HttpExecutor, RequestCtx, RequestExecutor, SelectionMode, Weighted,
+    mix_request_seed, pick_weighted, pick_with_mode,
 };
 
 use std::sync::Arc;
@@ -65,6 +65,8 @@ pub struct EngineConfig {
     pub ramp: Duration,
     /// Used as the histogram's highest trackable value, in microseconds.
     pub timeout: Duration,
+    pub arrival: ArrivalMode,
+    pub think_time_ms: Option<(u64, u64)>,
     pub plan: Arc<ExecutePlan>,
 }
 
@@ -102,6 +104,8 @@ impl EngineHandle {
             duration: config.duration,
             warmup: config.warmup,
             ramp: config.ramp,
+            arrival: config.arrival,
+            think_time_ms: config.think_time_ms,
             execute: config.plan,
         };
         let join = tokio::spawn(run_window(
@@ -138,6 +142,8 @@ impl EngineHandle {
             duration: config.duration,
             warmup: config.warmup,
             ramp: config.ramp,
+            arrival: config.arrival,
+            think_time_ms: config.think_time_ms,
             execute: config.plan,
         };
         let join = tokio::spawn(run_window(

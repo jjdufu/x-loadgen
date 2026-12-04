@@ -14,6 +14,358 @@ pub const MODEL_CLOSED_LOOP: &str = "closed_loop";
 pub const MODE_TOTAL: &str = "total";
 pub const MODE_PER_PROCESS: &str = "per_process";
 
+pub const SELECTION_WEIGHTED_DETERMINISTIC: &str = "weighted_deterministic";
+pub const SELECTION_WEIGHTED_RANDOM: &str = "weighted_random";
+pub const SELECTION_UNIFORM_RANDOM: &str = "uniform_random";
+pub const SELECTION_ROUND_ROBIN: &str = "round_robin";
+
+pub const TRAFFIC_MODE_FIXED: &str = "fixed";
+pub const TRAFFIC_MODE_RANDOM_STEP: &str = "random_step";
+pub const TRAFFIC_MODE_RANDOM_WALK: &str = "random_walk";
+
+pub const ARRIVAL_UNIFORM: &str = "uniform";
+pub const ARRIVAL_POISSON: &str = "poisson";
+
+pub const GUARD_ACTION_PAUSE: &str = "pause";
+pub const GUARD_ACTION_STOP: &str = "stop";
+
+fn default_traffic_mode() -> String {
+    TRAFFIC_MODE_FIXED.to_string()
+}
+const fn default_adjust_interval_secs() -> i64 {
+    15
+}
+const fn default_max_step_pct() -> i64 {
+    25
+}
+fn default_arrival() -> String {
+    ARRIVAL_UNIFORM.to_string()
+}
+const fn default_guard_window_secs() -> i64 {
+    30
+}
+const fn default_guard_min_samples() -> i64 {
+    20
+}
+const fn default_guard_status_threshold() -> i64 {
+    10
+}
+fn default_guard_action() -> String {
+    GUARD_ACTION_PAUSE.to_string()
+}
+
+/// Dynamic traffic-shaping specification (random QPS/concurrency ranges,
+/// Poisson arrivals, and closed-loop random think time).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TrafficShapeSpec {
+    /// `"fixed"`, `"random_step"`, or `"random_walk"`.
+    #[serde(default = "default_traffic_mode")]
+    pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qps_min: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qps_max: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concurrency_min: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concurrency_max: Option<i64>,
+    #[serde(default = "default_adjust_interval_secs")]
+    pub adjust_interval_secs: i64,
+    #[serde(default = "default_max_step_pct")]
+    pub max_step_pct: i64,
+    #[serde(default)]
+    pub spike_prob: f64,
+    /// `"uniform"` (fixed spacing) or `"poisson"` (exponential inter-arrival).
+    #[serde(default = "default_arrival")]
+    pub arrival: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub think_time_min_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub think_time_max_ms: Option<i64>,
+}
+
+impl Default for TrafficShapeSpec {
+    fn default() -> Self {
+        Self {
+            mode: default_traffic_mode(),
+            qps_min: None,
+            qps_max: None,
+            concurrency_min: None,
+            concurrency_max: None,
+            adjust_interval_secs: default_adjust_interval_secs(),
+            max_step_pct: default_max_step_pct(),
+            spike_prob: 0.0,
+            arrival: default_arrival(),
+            think_time_min_ms: None,
+            think_time_max_ms: None,
+        }
+    }
+}
+
+impl TrafficShapeSpec {
+    /// Whether this spec dynamically varies QPS/concurrency over time.
+    #[must_use]
+    pub fn is_dynamic(&self) -> bool {
+        matches!(
+            self.mode.trim(),
+            TRAFFIC_MODE_RANDOM_STEP | TRAFFIC_MODE_RANDOM_WALK
+        )
+    }
+
+    /// Whether this spec carries any non-default shaping behavior.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        !self.is_dynamic()
+            && self.arrival.trim() == ARRIVAL_UNIFORM
+            && self.think_time_min_ms.is_none()
+            && self.think_time_max_ms.is_none()
+    }
+
+    /// Validate traffic-shaping bounds against the run model.
+    ///
+    /// # Errors
+    ///
+    /// Returns validation error when bounds or modes are invalid.
+    pub fn validate(&self, model: &str) -> Result<(), StoreError> {
+        let mode = self.mode.trim();
+        if !matches!(
+            mode,
+            TRAFFIC_MODE_FIXED | TRAFFIC_MODE_RANDOM_STEP | TRAFFIC_MODE_RANDOM_WALK
+        ) {
+            return Err(StoreError::invalid(format!(
+                "traffic_shape.mode must be 'fixed', 'random_step', or 'random_walk', got {mode:?}"
+            )));
+        }
+        let arrival = self.arrival.trim();
+        if !matches!(arrival, ARRIVAL_UNIFORM | ARRIVAL_POISSON) {
+            return Err(StoreError::invalid(format!(
+                "traffic_shape.arrival must be 'uniform' or 'poisson', got {arrival:?}"
+            )));
+        }
+        if !(1..=3_600).contains(&self.adjust_interval_secs) {
+            return Err(StoreError::invalid(
+                "traffic_shape.adjust_interval_secs must be between 1 and 3600",
+            ));
+        }
+        if !(1..=100).contains(&self.max_step_pct) {
+            return Err(StoreError::invalid(
+                "traffic_shape.max_step_pct must be between 1 and 100",
+            ));
+        }
+        if !self.spike_prob.is_finite() || !(0.0..=1.0).contains(&self.spike_prob) {
+            return Err(StoreError::invalid(
+                "traffic_shape.spike_prob must be between 0.0 and 1.0",
+            ));
+        }
+        match (self.qps_min, self.qps_max) {
+            (Some(lo), Some(hi)) => {
+                if lo < 1 || hi < lo {
+                    return Err(StoreError::invalid(
+                        "traffic_shape.qps_min/qps_max must satisfy 1 <= qps_min <= qps_max",
+                    ));
+                }
+            }
+            (Some(_), None) | (None, Some(_)) => {
+                return Err(StoreError::invalid(
+                    "traffic_shape.qps_min and qps_max must both be set together",
+                ));
+            }
+            (None, None) => {}
+        }
+        match (self.concurrency_min, self.concurrency_max) {
+            (Some(lo), Some(hi)) => {
+                if lo < 1 || hi < lo || hi > 65_536 {
+                    return Err(StoreError::invalid(
+                        "traffic_shape.concurrency_min/concurrency_max must satisfy 1 <= min <= max <= 65536",
+                    ));
+                }
+            }
+            (Some(_), None) | (None, Some(_)) => {
+                return Err(StoreError::invalid(
+                    "traffic_shape.concurrency_min and concurrency_max must both be set together",
+                ));
+            }
+            (None, None) => {}
+        }
+        if self.is_dynamic() {
+            let has_qps = self.qps_min.is_some() && self.qps_max.is_some();
+            let has_conc = self.concurrency_min.is_some() && self.concurrency_max.is_some();
+            if !has_qps && !has_conc {
+                return Err(StoreError::invalid(
+                    "dynamic traffic_shape requires qps_min/qps_max and/or concurrency_min/concurrency_max",
+                ));
+            }
+            if model == MODEL_CLOSED_LOOP && has_qps && !has_conc {
+                return Err(StoreError::invalid(
+                    "closed_loop dynamic traffic_shape requires concurrency_min/concurrency_max",
+                ));
+            }
+        }
+        match (self.think_time_min_ms, self.think_time_max_ms) {
+            (Some(lo), Some(hi)) => {
+                if lo < 0 || hi < lo || hi > 60_000 {
+                    return Err(StoreError::invalid(
+                        "traffic_shape.think_time_min_ms/max_ms must satisfy 0 <= min <= max <= 60000",
+                    ));
+                }
+            }
+            (Some(lo), None) => {
+                if !(0..=60_000).contains(&lo) {
+                    return Err(StoreError::invalid(
+                        "traffic_shape.think_time_min_ms must be between 0 and 60000",
+                    ));
+                }
+            }
+            (None, Some(hi)) => {
+                if !(0..=60_000).contains(&hi) {
+                    return Err(StoreError::invalid(
+                        "traffic_shape.think_time_max_ms must be between 0 and 60000",
+                    ));
+                }
+            }
+            (None, None) => {}
+        }
+        Ok(())
+    }
+}
+
+/// Optional circuit-breaker / stop-loss guard for unattended long-running tasks.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SafetyGuardSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_error_rate: Option<f64>,
+    #[serde(default = "default_guard_window_secs")]
+    pub window_secs: i64,
+    #[serde(default = "default_guard_min_samples")]
+    pub min_samples: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stop_on_statuses: Vec<u16>,
+    #[serde(default = "default_guard_status_threshold")]
+    pub status_threshold: i64,
+    /// `"pause"` (drop QPS to 0) or `"stop"` (terminate run cleanly).
+    #[serde(default = "default_guard_action")]
+    pub action: String,
+}
+
+impl Default for SafetyGuardSpec {
+    fn default() -> Self {
+        Self {
+            max_error_rate: None,
+            window_secs: default_guard_window_secs(),
+            min_samples: default_guard_min_samples(),
+            stop_on_statuses: Vec::new(),
+            status_threshold: default_guard_status_threshold(),
+            action: default_guard_action(),
+        }
+    }
+}
+
+impl SafetyGuardSpec {
+    /// Whether no guard triggers are configured.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.max_error_rate.is_none() && self.stop_on_statuses.is_empty()
+    }
+
+    /// Validate safety guard thresholds.
+    ///
+    /// # Errors
+    ///
+    /// Returns validation error when thresholds or actions are invalid.
+    pub fn validate(&self) -> Result<(), StoreError> {
+        if let Some(rate) = self.max_error_rate
+            && (!rate.is_finite() || rate <= 0.0 || rate > 1.0)
+        {
+            return Err(StoreError::invalid(
+                "guard.max_error_rate must be in (0.0, 1.0]",
+            ));
+        }
+        if !(5..=3_600).contains(&self.window_secs) {
+            return Err(StoreError::invalid(
+                "guard.window_secs must be between 5 and 3600",
+            ));
+        }
+        if !(1..=100_000).contains(&self.min_samples) {
+            return Err(StoreError::invalid(
+                "guard.min_samples must be between 1 and 100000",
+            ));
+        }
+        for &code in &self.stop_on_statuses {
+            if !(100..=599).contains(&code) {
+                return Err(StoreError::invalid(format!(
+                    "guard.stop_on_statuses contains invalid HTTP status {code}"
+                )));
+            }
+        }
+        if !(1..=100_000).contains(&self.status_threshold) {
+            return Err(StoreError::invalid(
+                "guard.status_threshold must be between 1 and 100000",
+            ));
+        }
+        let action = self.action.trim();
+        if !matches!(action, GUARD_ACTION_PAUSE | GUARD_ACTION_STOP) {
+            return Err(StoreError::invalid(format!(
+                "guard.action must be 'pause' or 'stop', got {action:?}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn validate_selection_mode(field: &str, value: Option<&str>) -> Result<(), StoreError> {
+    let Some(raw) = value.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    if matches!(
+        raw,
+        SELECTION_WEIGHTED_DETERMINISTIC
+            | SELECTION_WEIGHTED_RANDOM
+            | SELECTION_UNIFORM_RANDOM
+            | SELECTION_ROUND_ROBIN
+    ) {
+        Ok(())
+    } else {
+        Err(StoreError::invalid(format!(
+            "{field} must be 'weighted_deterministic', 'weighted_random', 'uniform_random', or 'round_robin', got {raw:?}"
+        )))
+    }
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct ProfileSimulationExt {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    request_selection: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tenant_selection: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    detail_sample_rate: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    traffic_shape: Option<TrafficShapeSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    guard: Option<SafetyGuardSpec>,
+}
+
+impl ProfileSimulationExt {
+    fn from_config(cfg: &LoadConfig) -> Option<String> {
+        let ext = Self {
+            request_selection: cfg.request_selection.clone(),
+            tenant_selection: cfg.tenant_selection.clone(),
+            detail_sample_rate: cfg.detail_sample_rate,
+            traffic_shape: cfg.traffic_shape.clone().filter(|t| !t.is_empty()),
+            guard: cfg.guard.clone().filter(|g| !g.is_empty()),
+        };
+        if ext.request_selection.is_none()
+            && ext.tenant_selection.is_none()
+            && ext.detail_sample_rate.is_none()
+            && ext.traffic_shape.is_none()
+            && ext.guard.is_none()
+        {
+            return None;
+        }
+        serde_json::to_string(&ext).ok()
+    }
+}
+
 const fn default_concurrency() -> i64 {
     10
 }
@@ -88,6 +440,23 @@ pub struct LoadConfig {
     pub detail_retain_days: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail_retain_rows: Option<i64>,
+    /// Optional detail sample rate in `(0.0, 1.0]`. Failures are always stored;
+    /// successes are sampled to prevent SQLite growth during 24/7 loop runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail_sample_rate: Option<f64>,
+    /// Request selection mode: `weighted_deterministic` (default), `weighted_random`,
+    /// `uniform_random`, or `round_robin`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_selection: Option<String>,
+    /// Tenant pool selection mode (same options as `request_selection`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_selection: Option<String>,
+    /// Optional dynamic traffic-shaping specification (random QPS/concurrency, Poisson arrivals).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traffic_shape: Option<TrafficShapeSpec>,
+    /// Optional unattended safety guard (pause/stop on high error rate or specific HTTP statuses).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard: Option<SafetyGuardSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub callbacks: Option<CallbackRunSpec>,
 }
@@ -116,6 +485,11 @@ impl Default for LoadConfig {
             expected_reasons: Vec::new(),
             detail_retain_days: None,
             detail_retain_rows: None,
+            detail_sample_rate: None,
+            request_selection: None,
+            tenant_selection: None,
+            traffic_shape: None,
+            guard: None,
             callbacks: None,
         }
     }
@@ -235,6 +609,21 @@ impl LoadConfig {
         if let Some(cb) = self.callbacks.as_ref() {
             cb.validate()?;
         }
+        validate_selection_mode("request_selection", self.request_selection.as_deref())?;
+        validate_selection_mode("tenant_selection", self.tenant_selection.as_deref())?;
+        if let Some(rate) = self.detail_sample_rate
+            && (!rate.is_finite() || rate <= 0.0 || rate > 1.0)
+        {
+            return Err(StoreError::invalid(
+                "detail_sample_rate must be in (0.0, 1.0]",
+            ));
+        }
+        if let Some(shape) = self.traffic_shape.as_ref() {
+            shape.validate(self.model.trim())?;
+        }
+        if let Some(guard) = self.guard.as_ref() {
+            guard.validate()?;
+        }
         self.validate_retention_and_caps(max_qps, max_concurrency)
     }
 
@@ -273,9 +662,21 @@ impl LoadConfig {
     }
 
     /// Effective total QPS across all processes (`per_process` multiplies by `processes`).
+    /// When dynamic `traffic_shape` configures `qps_max`, the higher peak is used for caps.
     #[must_use]
     pub fn effective_total_qps(&self) -> Option<i64> {
-        let qps = self.qps?;
+        let base = self.qps;
+        let shape_max = self
+            .traffic_shape
+            .as_ref()
+            .filter(|s| s.is_dynamic())
+            .and_then(|s| s.qps_max);
+        let qps = match (base, shape_max) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }?;
         if self.qps_mode.trim() == MODE_PER_PROCESS && self.processes > 1 {
             Some(qps.saturating_mul(self.processes))
         } else {
@@ -283,13 +684,20 @@ impl LoadConfig {
         }
     }
 
-    /// Effective total concurrency across all processes.
+    /// Effective total concurrency across all processes (uses `traffic_shape.concurrency_max` when higher).
     #[must_use]
     pub fn effective_total_concurrency(&self) -> i64 {
+        let shape_max = self
+            .traffic_shape
+            .as_ref()
+            .filter(|s| s.is_dynamic())
+            .and_then(|s| s.concurrency_max)
+            .unwrap_or(0);
+        let conc = self.concurrency.max(shape_max);
         if self.qps_mode.trim() == MODE_PER_PROCESS && self.processes > 1 {
-            self.concurrency.saturating_mul(self.processes)
+            conc.saturating_mul(self.processes)
         } else {
-            self.concurrency
+            conc
         }
     }
 }
@@ -333,7 +741,7 @@ pub fn list_load_profiles(conn: &Connection) -> Result<Vec<LoadProfile>, StoreEr
                 token_refresh_skew_secs, include_request_id, processes,
                 qps_mode, requests_mode, loop_enabled, rounds, loop_interval_secs,
                 expected_reasons_json, detail_retain_days, detail_retain_rows,
-                assert_json, note, created_at, updated_at, trace_sampled, callbacks_json
+                assert_json, note, created_at, updated_at, trace_sampled, callbacks_json, simulation_json
          FROM load_profiles ORDER BY created_at DESC, name ASC",
     )?;
     let rows = stmt.query_map([], profile_from_row)?;
@@ -356,7 +764,7 @@ pub fn get_load_profile_by_id_or_name(
                 token_refresh_skew_secs, include_request_id, processes,
                 qps_mode, requests_mode, loop_enabled, rounds, loop_interval_secs,
                 expected_reasons_json, detail_retain_days, detail_retain_rows,
-                assert_json, note, created_at, updated_at, trace_sampled, callbacks_json
+                assert_json, note, created_at, updated_at, trace_sampled, callbacks_json, simulation_json
          FROM load_profiles WHERE id = ?1 OR name = ?1 LIMIT 1",
         params![key],
         profile_from_row,
@@ -377,7 +785,7 @@ pub fn get_load_profile(conn: &Connection, id: &str) -> Result<LoadProfile, Stor
                 token_refresh_skew_secs, include_request_id, processes,
                 qps_mode, requests_mode, loop_enabled, rounds, loop_interval_secs,
                 expected_reasons_json, detail_retain_days, detail_retain_rows,
-                assert_json, note, created_at, updated_at, trace_sampled, callbacks_json
+                assert_json, note, created_at, updated_at, trace_sampled, callbacks_json, simulation_json
          FROM load_profiles WHERE id = ?1",
         params![id],
         profile_from_row,
@@ -422,6 +830,7 @@ pub fn create_load_profile(
         .as_ref()
         .filter(|c| !c.is_empty())
         .and_then(|c| serde_json::to_string(c).ok());
+    let simulation_json = ProfileSimulationExt::from_config(&input.config);
     conn.execute(
         "INSERT INTO load_profiles (
             id, name, model, qps, concurrency, requests, duration_secs,
@@ -429,14 +838,14 @@ pub fn create_load_profile(
             token_refresh_skew_secs, include_request_id, processes,
             qps_mode, requests_mode, loop_enabled, rounds, loop_interval_secs,
             expected_reasons_json, detail_retain_days, detail_retain_rows,
-            assert_json, note, created_at, updated_at, trace_sampled, callbacks_json
+            assert_json, note, created_at, updated_at, trace_sampled, callbacks_json, simulation_json
          ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, ?7,
             ?8, ?9, ?10, ?11,
             ?12, ?13, ?14,
             ?15, ?16, ?17, ?18, ?19,
             ?20, ?21, ?22,
-            ?23, ?24, ?25, ?25, ?26, ?27
+            ?23, ?24, ?25, ?25, ?26, ?27, ?28
          )",
         params![
             id,
@@ -465,7 +874,8 @@ pub fn create_load_profile(
             non_empty_owned(input.note.as_deref()),
             now,
             i64::from(input.config.trace_sampled),
-            callbacks_json
+            callbacks_json,
+            simulation_json
         ],
     )
     .map_err(|err| map_unique_err(err, name))?;
@@ -509,6 +919,7 @@ pub fn update_load_profile(
         .as_ref()
         .filter(|c| !c.is_empty())
         .and_then(|c| serde_json::to_string(c).ok());
+    let simulation_json = ProfileSimulationExt::from_config(&input.config);
     conn.execute(
         "UPDATE load_profiles SET
             name = ?1, model = ?2, qps = ?3, concurrency = ?4, requests = ?5,
@@ -519,7 +930,7 @@ pub fn update_load_profile(
             loop_interval_secs = ?18, expected_reasons_json = ?19,
             detail_retain_days = ?20, detail_retain_rows = ?21,
             assert_json = ?22, note = ?23, updated_at = ?24,
-            trace_sampled = ?26, callbacks_json = ?27
+            trace_sampled = ?26, callbacks_json = ?27, simulation_json = ?28
          WHERE id = ?25",
         params![
             name,
@@ -548,7 +959,8 @@ pub fn update_load_profile(
             now,
             id,
             i64::from(input.config.trace_sampled),
-            callbacks_json
+            callbacks_json,
+            simulation_json
         ],
     )
     .map_err(|err| map_unique_err(err, name))?;
@@ -585,6 +997,10 @@ fn profile_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LoadProfile> {
     let reasons_raw: String = row.get(19)?;
     let assert_raw: Option<String> = row.get(22)?;
     let callbacks_raw: Option<String> = row.get(27)?;
+    let sim_raw: Option<String> = row.get(28)?;
+    let sim: ProfileSimulationExt = sim_raw
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
     Ok(LoadProfile {
         id: row.get(0)?,
         name: row.get(1)?,
@@ -610,6 +1026,11 @@ fn profile_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LoadProfile> {
             expected_reasons: serde_json::from_str(&reasons_raw).unwrap_or_default(),
             detail_retain_days: row.get(20)?,
             detail_retain_rows: row.get(21)?,
+            detail_sample_rate: sim.detail_sample_rate,
+            request_selection: sim.request_selection,
+            tenant_selection: sim.tenant_selection,
+            traffic_shape: sim.traffic_shape,
+            guard: sim.guard,
             callbacks: callbacks_raw.and_then(|s| serde_json::from_str(&s).ok()),
         },
         assert: assert_raw.and_then(|s| serde_json::from_str(&s).ok()),
@@ -655,5 +1076,50 @@ mod tests {
         let mut bad_dur = cfg;
         bad_dur.duration_secs = Some(604_801);
         assert!(bad_dur.validate(None, None).is_err());
+    }
+
+    #[test]
+    fn validate_traffic_shape_selection_guard_and_caps() {
+        use super::{SafetyGuardSpec, TrafficShapeSpec};
+        let mut cfg = LoadConfig {
+            duration_secs: Some(30),
+            qps: Some(50),
+            concurrency: 10,
+            request_selection: Some("weighted_random".into()),
+            tenant_selection: Some("uniform_random".into()),
+            detail_sample_rate: Some(0.1),
+            traffic_shape: Some(TrafficShapeSpec {
+                mode: "random_walk".into(),
+                qps_min: Some(20),
+                qps_max: Some(120),
+                concurrency_min: Some(4),
+                concurrency_max: Some(40),
+                adjust_interval_secs: 10,
+                max_step_pct: 30,
+                spike_prob: 0.1,
+                arrival: "poisson".into(),
+                think_time_min_ms: Some(10),
+                think_time_max_ms: Some(100),
+            }),
+            guard: Some(SafetyGuardSpec {
+                max_error_rate: Some(0.2),
+                window_secs: 30,
+                min_samples: 20,
+                stop_on_statuses: vec![402, 503],
+                status_threshold: 5,
+                action: "pause".into(),
+            }),
+            ..LoadConfig::default()
+        };
+        cfg.validate(Some(150), Some(50))
+            .expect("valid shape + guard");
+        assert_eq!(cfg.effective_total_qps(), Some(120));
+        assert_eq!(cfg.effective_total_concurrency(), 40);
+        // Server cap below traffic_shape.qps_max must be rejected.
+        assert!(cfg.validate(Some(100), Some(50)).is_err());
+        assert!(cfg.validate(Some(150), Some(30)).is_err());
+        // Invalid selection mode / sample rate rejected.
+        cfg.request_selection = Some("bogus".into());
+        assert!(cfg.validate(None, None).is_err());
     }
 }

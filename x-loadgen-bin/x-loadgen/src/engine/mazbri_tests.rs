@@ -367,6 +367,8 @@ async fn crypto_and_business_failures_are_recorded_as_failed_samples() {
                 value: TenantChoice { name: "t".into() },
             }],
             expected_reasons: vec!["ok".into()],
+            request_selection: crate::engine::SelectionMode::WeightedDeterministic,
+            tenant_selection: crate::engine::SelectionMode::WeightedDeterministic,
         };
         for index in 0..REQUESTS {
             let executed = execute_one(&plan, &executor, index).await;

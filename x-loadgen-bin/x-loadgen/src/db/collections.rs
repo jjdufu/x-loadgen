@@ -707,6 +707,110 @@ pub fn update_request(
     get_request(conn, id)
 }
 
+/// Payload for `POST /api/v1/collections/{id}/sync-requests`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncRequestsInput {
+    pub requests: Vec<RequestDraft>,
+    /// When true (default), existing requests matched by `name` keep their saved `weight`.
+    #[serde(default = "default_true_sync")]
+    pub preserve_weights: bool,
+    /// When true, delete requests in this collection whose `name` is not present in `requests`.
+    #[serde(default)]
+    pub prune_missing: bool,
+}
+
+const fn default_true_sync() -> bool {
+    true
+}
+
+/// Summary returned by `POST /api/v1/collections/{id}/sync-requests`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncRequestsResult {
+    pub collection_id: String,
+    pub created: usize,
+    pub updated: usize,
+    pub deleted: usize,
+    pub total: usize,
+    pub requests: Vec<SavedRequest>,
+}
+
+/// Idempotently upsert a batch of requests inside `collection_id` matched by `name`.
+///
+/// # Errors
+///
+/// Returns not-found if `collection_id` is unknown, or validation/storage errors.
+pub fn sync_collection_requests(
+    conn: &Connection,
+    collection_id: &str,
+    input: &SyncRequestsInput,
+) -> Result<SyncRequestsResult, StoreError> {
+    let _ = get_collection(conn, collection_id)?;
+    let mut existing_stmt = conn.prepare(
+        "SELECT id, collection_id, name, sort_order, protocol, method, endpoint,
+                params_json, headers_json, body_json, auth_json, mazbri_json,
+                tls_json, assertions_json, weight, timeout_secs, created_at, updated_at,
+                captures_json
+         FROM requests WHERE collection_id = ?1 ORDER BY sort_order ASC, created_at ASC",
+    )?;
+    let existing_list: Vec<SavedRequest> = existing_stmt
+        .query_map(params![collection_id], request_from_row)?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(existing_stmt);
+
+    let mut by_name: HashMap<String, SavedRequest> = existing_list
+        .into_iter()
+        .map(|r| (r.name.clone(), r))
+        .collect();
+    let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut created = 0_usize;
+    let mut updated = 0_usize;
+    let mut deleted = 0_usize;
+    let mut out_requests: Vec<SavedRequest> = Vec::with_capacity(input.requests.len());
+
+    let tx = conn.unchecked_transaction()?;
+    for (idx, raw_draft) in input.requests.iter().enumerate() {
+        let mut draft = raw_draft.clone();
+        draft.collection_id = Some(collection_id.to_string());
+        if draft.sort_order.is_none() {
+            draft.sort_order = i64::try_from(idx).ok();
+        }
+        let norm = draft.validate(true)?;
+        if !seen_names.insert(norm.name.clone()) {
+            return Err(StoreError::invalid(format!(
+                "duplicate request name '{}' in sync batch",
+                norm.name
+            )));
+        }
+        if let Some(prev) = by_name.remove(&norm.name) {
+            if input.preserve_weights {
+                draft.weight = prev.weight.max(1);
+            }
+            let saved = update_request(&tx, &prev.id, &draft)?;
+            updated += 1;
+            out_requests.push(saved);
+        } else {
+            let saved = create_request(&tx, &draft)?;
+            created += 1;
+            out_requests.push(saved);
+        }
+    }
+    if input.prune_missing {
+        for (_, stale) in by_name {
+            delete_request(&tx, &stale.id)?;
+            deleted += 1;
+        }
+    }
+    tx.commit()?;
+    Ok(SyncRequestsResult {
+        collection_id: collection_id.to_string(),
+        created,
+        updated,
+        deleted,
+        total: out_requests.len(),
+        requests: out_requests,
+    })
+}
+
 /// Delete a saved request.
 ///
 /// # Errors

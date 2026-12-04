@@ -1,14 +1,18 @@
 //! Coordinates concurrent runs, caps, windows, stop/resume, and checkpoints.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use rand::RngExt;
 use rusqlite::Connection;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
+use crate::db::profiles::{
+    GUARD_ACTION_STOP, MODEL_OPEN_LOOP, SafetyGuardSpec, TRAFFIC_MODE_RANDOM_WALK, TrafficShapeSpec,
+};
 use crate::db::runs::{
     NewRun, RunRecord, STATUS_FAILED, STATUS_FINISHED, STATUS_INTERRUPTED, STATUS_RUNNING,
     STATUS_STOPPED, STATUS_STOPPING, append_interrupt_range, append_timeline, get_run, insert_run,
@@ -25,8 +29,8 @@ use crate::engine::metrics::{CounterSnapshot, Metrics, unix_now_ms};
 use crate::engine::snapshot::{RunSnapshot, compile_run_snapshot};
 use crate::engine::windows::{WindowRecord, open_window, seal_open_db_windows, write_window};
 use crate::engine::{
-    EngineConfig, EngineHandle, EngineModel, ExecutePlan, HttpExecutor, LiveTraffic, ProductChoice,
-    TenantChoice, Weighted,
+    ArrivalMode, EngineConfig, EngineHandle, EngineModel, ExecutePlan, HttpExecutor, LiveTraffic,
+    ProductChoice, SamplingSink, SelectionMode, TenantChoice, Weighted,
 };
 
 enum WindowOutcome {
@@ -67,6 +71,8 @@ pub struct RunningTask {
     window_index: AtomicI64,
     stop_kind: Mutex<StopKind>,
     cluster_status: Mutex<Option<String>>,
+    traffic_shape: Mutex<Option<TrafficShapeSpec>>,
+    guard_paused: AtomicBool,
     processes: u32,
 }
 
@@ -197,9 +203,26 @@ impl Supervisor {
         self.lock_tasks()
             .iter()
             .filter(|(id, _)| exclude.is_none_or(|skip| *id != skip))
-            .map(|(_, task)| TrafficShare {
-                qps: task.current_qps(),
-                concurrency: task.current_concurrency(),
+            .map(|(_, task)| {
+                let shape = task
+                    .traffic_shape
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                let shape_qps = shape
+                    .as_ref()
+                    .filter(|s| s.is_dynamic())
+                    .and_then(|s| s.qps_max)
+                    .map_or(0, as_u64);
+                let shape_conc = shape
+                    .as_ref()
+                    .filter(|s| s.is_dynamic())
+                    .and_then(|s| s.concurrency_max)
+                    .map_or(0, as_u64);
+                TrafficShare {
+                    qps: task.current_qps().max(shape_qps),
+                    concurrency: task.current_concurrency().max(shape_conc),
+                }
             })
             .collect()
     }
@@ -359,10 +382,11 @@ impl Supervisor {
         id: &str,
         qps: Option<u64>,
         concurrency: Option<u64>,
+        traffic_shape: Option<&TrafficShapeSpec>,
     ) -> Result<RunRecord, StoreError> {
-        if qps.is_none() && concurrency.is_none() {
+        if qps.is_none() && concurrency.is_none() && traffic_shape.is_none() {
             return Err(StoreError::invalid(
-                "traffic patch must include qps and/or concurrency",
+                "traffic patch must include qps, concurrency, and/or traffic_shape",
             ));
         }
         let task = self
@@ -375,19 +399,61 @@ impl Supervisor {
                 "traffic can only be changed while the run is running",
             ));
         }
+        let run_model = serde_json::from_str::<RunSnapshot>(&record.snapshot_json)
+            .map_or_else(|_| MODEL_OPEN_LOOP.to_string(), |s| s.template.model);
+        if let Some(shape) = traffic_shape {
+            shape.validate(&run_model)?;
+        }
         let old_qps = task.current_qps();
         let old_conc = task.current_concurrency();
-        let new_qps = qps.unwrap_or(old_qps);
-        let new_conc = concurrency.unwrap_or(old_conc).max(1);
+        let mut new_qps = qps.unwrap_or(old_qps);
+        let mut new_conc = concurrency.unwrap_or(old_conc).max(1);
+        let mut cap_qps = new_qps;
+        let mut cap_conc = new_conc;
+        if let Some(shape) = traffic_shape.filter(|s| s.is_dynamic()) {
+            if let (Some(lo), Some(hi)) = (shape.qps_min, shape.qps_max) {
+                let lo_u = as_u64(lo);
+                let hi_u = as_u64(hi);
+                cap_qps = cap_qps.max(hi_u);
+                if qps.is_none() {
+                    new_qps = new_qps.clamp(lo_u, hi_u);
+                }
+            }
+            if let (Some(lo), Some(hi)) = (shape.concurrency_min, shape.concurrency_max) {
+                let lo_u = as_u64(lo).max(1);
+                let hi_u = as_u64(hi).max(lo_u);
+                cap_conc = cap_conc.max(hi_u);
+                if concurrency.is_none() {
+                    new_conc = new_conc.clamp(lo_u, hi_u);
+                }
+            }
+        }
         limits::check_caps(
             &self.running_shares(Some(id)),
             TrafficShare {
-                qps: new_qps,
-                concurrency: new_conc,
+                qps: cap_qps,
+                concurrency: cap_conc,
             },
             self.max_qps,
             self.max_concurrency,
         )?;
+        {
+            let mut guard = task
+                .traffic_shape
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(shape) = traffic_shape.cloned() {
+                *guard = if shape.is_dynamic() {
+                    Some(shape)
+                } else {
+                    None
+                };
+            } else {
+                // Explicit fixed qps/concurrency patch disables dynamic shaping.
+                *guard = None;
+            }
+        }
+        task.guard_paused.store(false, Ordering::Relaxed);
         task.traffic.qps.store(new_qps, Ordering::Relaxed);
         task.traffic.concurrency.store(new_conc, Ordering::Relaxed);
         task.current_qps.store(new_qps, Ordering::Relaxed);
@@ -404,6 +470,7 @@ impl Supervisor {
                 "old_concurrency": old_conc,
                 "qps": new_qps,
                 "concurrency": new_conc,
+                "traffic_shape": traffic_shape,
             })),
         )?;
         get_run(&conn, id)
@@ -500,6 +567,11 @@ impl Supervisor {
             qps: AtomicU64::new(qps),
             concurrency: AtomicU64::new(concurrency),
         });
+        let init_shape = snapshot
+            .template
+            .traffic_shape
+            .clone()
+            .filter(TrafficShapeSpec::is_dynamic);
         let task = Arc::new(RunningTask {
             cancel: cancel.clone(),
             traffic,
@@ -509,9 +581,17 @@ impl Supervisor {
             window_index: AtomicI64::new(resume_plan.start_window),
             stop_kind: Mutex::new(StopKind::None),
             cluster_status: Mutex::new(None),
+            traffic_shape: Mutex::new(init_shape),
+            guard_paused: AtomicBool::new(false),
             processes,
         });
         self.lock_tasks().insert(run_id.clone(), Arc::clone(&task));
+        let shaper_handle = self.spawn_shaper_and_guard(
+            run_id.clone(),
+            Arc::clone(&task),
+            snapshot.template.guard.clone(),
+            processes,
+        );
         let supervisor = self.clone();
         tokio::spawn(async move {
             let result = crate::engine::cluster::drive_cluster(
@@ -522,6 +602,8 @@ impl Supervisor {
                 resume_plan,
             )
             .await;
+            task.cancel.cancel();
+            let _ = shaper_handle.await;
             supervisor.consolidate_cluster_checkpoints(&run_id, processes);
             let status = task
                 .cluster_status()
@@ -660,6 +742,7 @@ impl Supervisor {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn drive_inner(
         &self,
         run_id: &str,
@@ -678,7 +761,15 @@ impl Supervisor {
             self.prepare_single_resume(run_id, &metrics, resume_end_ms)?;
         let writer = DetailWriter::start(&self.paths, run_id, 0, WriterConfig::default())
             .map_err(|err| StoreError::Other(err.context("start detail writer")))?;
-        let sink: Arc<dyn crate::engine::SampleSink> = Arc::new(writer.handle());
+        let raw_sink: Arc<dyn crate::engine::SampleSink> = Arc::new(writer.handle());
+        let sink: Arc<dyn crate::engine::SampleSink> = if let Some(rate) =
+            snapshot.template.detail_sample_rate
+            && rate < 1.0
+        {
+            Arc::new(SamplingSink::new(raw_sink, rate))
+        } else {
+            raw_sink
+        };
 
         let (qps, concurrency) = {
             let conn = self.lock_db();
@@ -697,6 +788,11 @@ impl Supervisor {
             qps: AtomicU64::new(qps),
             concurrency: AtomicU64::new(concurrency),
         });
+        let init_shape = snapshot
+            .template
+            .traffic_shape
+            .clone()
+            .filter(TrafficShapeSpec::is_dynamic);
         let task = Arc::new(RunningTask {
             cancel: cancel.clone(),
             traffic: Arc::clone(&traffic),
@@ -706,10 +802,18 @@ impl Supervisor {
             window_index: AtomicI64::new(resume_plan.start_window),
             stop_kind: Mutex::new(StopKind::None),
             cluster_status: Mutex::new(None),
+            traffic_shape: Mutex::new(init_shape),
+            guard_paused: AtomicBool::new(false),
             processes: 1,
         });
         self.lock_tasks()
             .insert(run_id.to_string(), Arc::clone(&task));
+        let shaper_handle = self.spawn_shaper_and_guard(
+            run_id.to_string(),
+            Arc::clone(&task),
+            snapshot.template.guard.clone(),
+            1,
+        );
 
         let checkpoint_cancel = cancel.clone();
         let checkpoint_metrics = Arc::clone(&metrics);
@@ -754,6 +858,7 @@ impl Supervisor {
             .await?;
 
         cancel.cancel();
+        let _ = shaper_handle.await;
         let _ = cp_handle.await;
         publish_checkpoint(&writer, &metrics, task.window_index(), &self.db, run_id);
         close_writer(&writer);
@@ -1029,6 +1134,112 @@ impl Supervisor {
         Ok(WindowOutcome::Completed)
     }
 
+    fn spawn_shaper_and_guard(
+        &self,
+        run_id: String,
+        task: Arc<RunningTask>,
+        guard: Option<SafetyGuardSpec>,
+        processes: u32,
+    ) -> tokio::task::JoinHandle<()> {
+        let supervisor = self.clone();
+        let active_guard = guard.filter(|g| !g.is_empty());
+        tokio::spawn(async move {
+            let mut last_adjust = tokio::time::Instant::now();
+            let mut tick_count: u64 = 0;
+            loop {
+                tokio::select! {
+                    () = task.cancel.cancelled() => break,
+                    () = tokio::time::sleep(Duration::from_secs(1)) => {}
+                }
+                if task.cancel.is_cancelled() {
+                    break;
+                }
+                tick_count = tick_count.saturating_add(1);
+
+                // 1. Dynamic traffic shaper (random_step / random_walk)
+                if !task.guard_paused.load(Ordering::Relaxed) {
+                    let shape = task
+                        .traffic_shape
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    if let Some(shape) = shape.filter(TrafficShapeSpec::is_dynamic) {
+                        let interval =
+                            Duration::from_secs(as_u64(shape.adjust_interval_secs).max(1));
+                        if last_adjust.elapsed() >= interval {
+                            last_adjust = tokio::time::Instant::now();
+                            let cur_qps = task.current_qps();
+                            let cur_conc = task.current_concurrency();
+                            let (next_qps, next_conc) =
+                                draw_next_traffic(&shape, cur_qps, cur_conc);
+                            if next_qps != cur_qps || next_conc != cur_conc {
+                                task.traffic.qps.store(next_qps, Ordering::Relaxed);
+                                task.traffic.concurrency.store(next_conc, Ordering::Relaxed);
+                                task.current_qps.store(next_qps, Ordering::Relaxed);
+                                task.current_concurrency.store(next_conc, Ordering::Relaxed);
+                                let conn = supervisor.lock_db();
+                                let qps_i = i64::try_from(next_qps).ok();
+                                let conc_i = i64::try_from(next_conc).unwrap_or(i64::MAX);
+                                let _ = set_current_traffic(&conn, &run_id, qps_i, conc_i);
+                            }
+                        }
+                    }
+                }
+
+                // 2. Safety guard check every 2 seconds
+                if tick_count.is_multiple_of(2)
+                    && !task.guard_paused.load(Ordering::Relaxed)
+                    && let Some(spec) = active_guard.as_ref()
+                {
+                    let slots = if processes > 1 {
+                        let snaps = crate::engine::load_live_snapshots(
+                            &supervisor.paths,
+                            &run_id,
+                            processes,
+                        );
+                        crate::engine::merge_live(&snaps, 60_000_000)
+                            .map_or_else(|_| Vec::new(), |m| m.timeseries)
+                    } else {
+                        task.metrics.timeseries_slots()
+                    };
+                    if let Some(reason) = evaluate_safety_guard(spec, &slots) {
+                        warn!(run_id = %run_id, reason = %reason, action = %spec.action, "safety guard triggered");
+                        if spec.action.trim() == GUARD_ACTION_STOP {
+                            {
+                                let conn = supervisor.lock_db();
+                                let _ = append_timeline(
+                                    &conn,
+                                    &run_id,
+                                    "guard_stopped",
+                                    Some(serde_json::json!({ "reason": reason })),
+                                );
+                            }
+                            let _ = supervisor.request_stop(&run_id, StopKind::User);
+                            break;
+                        }
+                        task.guard_paused.store(true, Ordering::Relaxed);
+                        task.traffic.qps.store(0, Ordering::Relaxed);
+                        task.current_qps.store(0, Ordering::Relaxed);
+                        let cur_concurrency = task.current_concurrency();
+                        let conn = supervisor.lock_db();
+                        let _ = set_current_traffic(
+                            &conn,
+                            &run_id,
+                            Some(0),
+                            i64::try_from(cur_concurrency).unwrap_or(i64::MAX),
+                        );
+                        let _ = append_timeline(
+                            &conn,
+                            &run_id,
+                            "guard_paused",
+                            Some(serde_json::json!({ "reason": reason })),
+                        );
+                    }
+                }
+            }
+        })
+    }
+
     fn finish_run(&self, run_id: &str, status: &str, error: Option<&str>) {
         self.lock_tasks().remove(run_id);
         let conn = self.lock_db();
@@ -1131,6 +1342,124 @@ pub fn build_plan_from_snapshot(snapshot: &RunSnapshot) -> ExecutePlan {
         products,
         tenants,
         expected_reasons: snapshot.template.expected_reasons.clone(),
+        request_selection: SelectionMode::from_opt_str(
+            snapshot.template.request_selection.as_deref(),
+        ),
+        tenant_selection: SelectionMode::from_opt_str(
+            snapshot.template.tenant_selection.as_deref(),
+        ),
+    }
+}
+
+fn draw_value(
+    lo: u64,
+    hi: u64,
+    current: u64,
+    walk: bool,
+    max_step_pct: i64,
+    spike_prob: f64,
+) -> u64 {
+    if hi <= lo {
+        return lo;
+    }
+    let mut rng = rand::rng();
+    let span = hi - lo;
+    if spike_prob > 0.0 && rng.random::<f64>() < spike_prob {
+        let spike_lo = hi.saturating_sub((span / 5).max(1));
+        return rng.random_range(spike_lo..=hi);
+    }
+    if walk {
+        let pct = as_u64(max_step_pct).clamp(1, 100);
+        let step = ((span.saturating_mul(pct)) / 100).max(1);
+        let win_lo = current.saturating_sub(step).max(lo);
+        let win_hi = current.saturating_add(step).min(hi);
+        rng.random_range(win_lo..=win_hi)
+    } else {
+        rng.random_range(lo..=hi)
+    }
+}
+
+fn draw_next_traffic(shape: &TrafficShapeSpec, cur_qps: u64, cur_conc: u64) -> (u64, u64) {
+    let walk = shape.mode.trim() == TRAFFIC_MODE_RANDOM_WALK;
+    let next_qps = match (shape.qps_min, shape.qps_max) {
+        (Some(lo), Some(hi)) => draw_value(
+            as_u64(lo).max(1),
+            as_u64(hi).max(1),
+            cur_qps.max(1),
+            walk,
+            shape.max_step_pct,
+            shape.spike_prob,
+        ),
+        _ => cur_qps,
+    };
+    let next_conc = match (shape.concurrency_min, shape.concurrency_max) {
+        (Some(lo), Some(hi)) => draw_value(
+            as_u64(lo).max(1),
+            as_u64(hi).max(1),
+            cur_conc.max(1),
+            walk,
+            shape.max_step_pct,
+            shape.spike_prob,
+        ),
+        _ => cur_conc,
+    };
+    (next_qps, next_conc.max(1))
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn evaluate_safety_guard(
+    spec: &SafetyGuardSpec,
+    slots: &[crate::engine::RingSlot],
+) -> Option<String> {
+    let now_sec = u64::try_from((unix_now_ms() / 1000).max(0)).unwrap_or(0);
+    let cutoff = now_sec.saturating_sub(as_u64(spec.window_secs));
+    let mut samples: u64 = 0;
+    let mut failures: u64 = 0;
+    let mut matched_status: u64 = 0;
+    for slot in slots {
+        if slot.unix_sec < cutoff || slot.warmup {
+            continue;
+        }
+        samples = samples.saturating_add(slot.samples);
+        failures = failures.saturating_add(slot.failure);
+        if !spec.stop_on_statuses.is_empty() {
+            for &code in &spec.stop_on_statuses {
+                if let Some(&cnt) = slot.status_counts.get(&code) {
+                    matched_status = matched_status.saturating_add(cnt);
+                }
+            }
+        }
+    }
+    if !spec.stop_on_statuses.is_empty() && matched_status >= as_u64(spec.status_threshold) {
+        return Some(format!(
+            "matched HTTP statuses {:?} count {} >= threshold {} in last {}s",
+            spec.stop_on_statuses, matched_status, spec.status_threshold, spec.window_secs
+        ));
+    }
+    if let Some(max_err) = spec.max_error_rate
+        && samples >= as_u64(spec.min_samples)
+        && samples > 0
+    {
+        let err_rate = (failures as f64) / (samples as f64);
+        if err_rate > max_err {
+            return Some(format!(
+                "rolling error rate {:.2}% ({failures}/{samples}) > {:.2}% in last {}s",
+                err_rate * 100.0,
+                max_err * 100.0,
+                spec.window_secs
+            ));
+        }
+    }
+    None
+}
+
+fn think_time_range(template: &crate::db::profiles::LoadConfig) -> Option<(u64, u64)> {
+    let shape = template.traffic_shape.as_ref()?;
+    match (shape.think_time_min_ms, shape.think_time_max_ms) {
+        (Some(lo), Some(hi)) => Some((as_u64(lo), as_u64(hi))),
+        (Some(lo), None) => Some((as_u64(lo), as_u64(lo))),
+        (None, Some(hi)) => Some((0, as_u64(hi))),
+        (None, None) => None,
     }
 }
 
@@ -1147,6 +1476,8 @@ fn window_config(
     } else {
         EngineModel::OpenLoop
     };
+    let arrival =
+        ArrivalMode::from_opt_str(template.traffic_shape.as_ref().map(|s| s.arrival.as_str()));
     EngineConfig {
         model,
         qps: Some(task.current_qps()),
@@ -1161,6 +1492,8 @@ fn window_config(
         warmup: Duration::from_secs(as_u64(template.warmup_secs)).saturating_sub(partial_elapsed),
         ramp: Duration::from_secs(as_u64(template.ramp_secs)).saturating_sub(partial_elapsed),
         timeout: Duration::from_secs(as_u64(template.timeout_secs).max(1)),
+        arrival,
+        think_time_ms: think_time_range(template),
         plan: Arc::clone(plan),
     }
 }

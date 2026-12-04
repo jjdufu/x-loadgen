@@ -4,7 +4,7 @@
       <!-- Load / Refresh Error Alerts -->
       <div
         v-if="loadError && run"
-        role="alert"
+        :role="isWindowFocused ? 'alert' : 'status'"
         class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-300 bg-rose-50 px-3.5 py-2 text-xs text-rose-700 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-300"
       >
         <span>报告数据加载失败：{{ loadError }}</span>
@@ -114,7 +114,7 @@
 
       <UiCard
         v-if="loadError && !run"
-        role="alert"
+        :role="isWindowFocused ? 'alert' : 'status'"
         class="space-y-3 p-6 text-center"
       >
         <h2 class="text-sm font-semibold text-foreground">加载失败</h2>
@@ -148,31 +148,115 @@
         <UiCard v-if="isRunning" class="px-3.5 py-2.5">
           <form class="flex flex-wrap items-end gap-3" @submit.prevent="applyTrafficPatch">
             <div class="space-y-1">
-              <label class="block text-[11px] font-medium text-muted-foreground">目标 QPS</label>
-              <UiInput
-                :model-value="tuneQps"
-                type="number"
-                min="1"
+              <label class="block text-[11px] font-medium text-muted-foreground">模式</label>
+              <UiSelect
+                :model-value="tuneMode"
                 size="sm"
-                mono
+                wrapper-class="w-28"
                 :disabled="actionBusy === 'tune'"
-                class="w-32"
-                @update:model-value="(v) => (tuneQps = Math.max(1, Number(v) || 1))"
-              />
+                @update:model-value="(v) => (tuneMode = v as 'fixed' | 'random_walk' | 'random_step')"
+              >
+                <option value="fixed">固定</option>
+                <option value="random_walk">随机游走</option>
+                <option value="random_step">随机跳变</option>
+              </UiSelect>
             </div>
-            <div class="space-y-1">
-              <label class="block text-[11px] font-medium text-muted-foreground">并发上限</label>
-              <UiInput
-                :model-value="tuneConcurrency"
-                type="number"
-                min="1"
-                size="sm"
-                mono
-                :disabled="actionBusy === 'tune'"
-                class="w-32"
-                @update:model-value="(v) => (tuneConcurrency = Math.max(1, Number(v) || 1))"
-              />
-            </div>
+            <template v-if="tuneMode === 'fixed'">
+              <div class="space-y-1">
+                <label class="block text-[11px] font-medium text-muted-foreground">目标 QPS</label>
+                <UiInput
+                  :model-value="tuneQps"
+                  type="number"
+                  min="1"
+                  size="sm"
+                  mono
+                  :disabled="actionBusy === 'tune'"
+                  class="w-28"
+                  @update:model-value="(v) => (tuneQps = Math.max(1, Number(v) || 1))"
+                />
+              </div>
+              <div class="space-y-1">
+                <label class="block text-[11px] font-medium text-muted-foreground">并发上限</label>
+                <UiInput
+                  :model-value="tuneConcurrency"
+                  type="number"
+                  min="1"
+                  size="sm"
+                  mono
+                  :disabled="actionBusy === 'tune'"
+                  class="w-28"
+                  @update:model-value="(v) => (tuneConcurrency = Math.max(1, Number(v) || 1))"
+                />
+              </div>
+            </template>
+            <template v-else>
+              <div class="space-y-1">
+                <label class="block text-[11px] font-medium text-muted-foreground">QPS 区间</label>
+                <div class="flex items-center gap-1">
+                  <UiInput
+                    :model-value="tuneQpsMin"
+                    type="number"
+                    min="1"
+                    size="sm"
+                    mono
+                    :disabled="actionBusy === 'tune'"
+                    class="w-20"
+                    @update:model-value="(v) => (tuneQpsMin = Math.max(1, Number(v) || 1))"
+                  />
+                  <span class="text-xs text-muted-foreground">–</span>
+                  <UiInput
+                    :model-value="tuneQpsMax"
+                    type="number"
+                    min="1"
+                    size="sm"
+                    mono
+                    :disabled="actionBusy === 'tune'"
+                    class="w-20"
+                    @update:model-value="(v) => (tuneQpsMax = Math.max(1, Number(v) || 1))"
+                  />
+                </div>
+              </div>
+              <div class="space-y-1">
+                <label class="block text-[11px] font-medium text-muted-foreground">并发区间</label>
+                <div class="flex items-center gap-1">
+                  <UiInput
+                    :model-value="tuneConcMin"
+                    type="number"
+                    min="1"
+                    size="sm"
+                    mono
+                    :disabled="actionBusy === 'tune'"
+                    class="w-20"
+                    @update:model-value="(v) => (tuneConcMin = Math.max(1, Number(v) || 1))"
+                  />
+                  <span class="text-xs text-muted-foreground">–</span>
+                  <UiInput
+                    :model-value="tuneConcMax"
+                    type="number"
+                    min="1"
+                    size="sm"
+                    mono
+                    :disabled="actionBusy === 'tune'"
+                    class="w-20"
+                    @update:model-value="(v) => (tuneConcMax = Math.max(1, Number(v) || 1))"
+                  />
+                </div>
+              </div>
+              <div class="space-y-1">
+                <label class="block text-[11px] font-medium text-muted-foreground">周期 (秒)</label>
+                <UiInput
+                  :model-value="tuneIntervalSecs"
+                  type="number"
+                  min="1"
+                  max="3600"
+                  size="sm"
+                  mono
+                  :disabled="actionBusy === 'tune'"
+                  class="w-20"
+                  @update:model-value="(v) => (tuneIntervalSecs = Math.max(1, Number(v) || 15))"
+                />
+              </div>
+            </template>
             <UiButton type="submit" variant="default" size="sm" :disabled="actionBusy !== null">
               {{ actionBusy === "tune" ? "下发中…" : "应用" }}
             </UiButton>
@@ -847,7 +931,7 @@ import {
   formatVerdictResult,
   runStatusBadgeVariant,
 } from "../helpers/format";
-import { isPageVisible } from "../modules/activity";
+import { isPageVisible, isWindowFocused } from "../modules/activity";
 import { askConfirm } from "../modules/confirm";
 import { toast } from "../modules/toast";
 import { openRunReplayInWorkspace } from "../stores/workspace";
@@ -888,8 +972,14 @@ const sampleFilterMinMs = ref("");
 const sampleFilterTenant = ref("");
 const sampleFilterId = ref("");
 const expandedSamples = ref(new Set<string>());
+const tuneMode = ref<"fixed" | "random_walk" | "random_step">("fixed");
 const tuneQps = ref(20);
 const tuneConcurrency = ref(10);
+const tuneQpsMin = ref(20);
+const tuneQpsMax = ref(100);
+const tuneConcMin = ref(4);
+const tuneConcMax = ref(32);
+const tuneIntervalSecs = ref(15);
 const activeDetailTab = ref<
   "charts" | "samples" | "windows" | "timeline" | "snapshot"
 >("charts");
@@ -1306,6 +1396,21 @@ async function fetchAll(): Promise<void> {
   if (!initializedInputs) {
     if (statsData.current_qps) tuneQps.value = statsData.current_qps;
     if (statsData.current_concurrency) tuneConcurrency.value = statsData.current_concurrency;
+    const snapShape = (run.value?.snapshot as { template?: { traffic_shape?: { mode?: string; qps_min?: number; qps_max?: number; concurrency_min?: number; concurrency_max?: number; adjust_interval_secs?: number } } } | undefined)?.template?.traffic_shape;
+    if (snapShape?.mode === "random_walk" || snapShape?.mode === "random_step") {
+      tuneMode.value = snapShape.mode;
+      if (snapShape.qps_min) tuneQpsMin.value = snapShape.qps_min;
+      if (snapShape.qps_max) tuneQpsMax.value = snapShape.qps_max;
+      if (snapShape.concurrency_min) tuneConcMin.value = snapShape.concurrency_min;
+      if (snapShape.concurrency_max) tuneConcMax.value = snapShape.concurrency_max;
+      if (snapShape.adjust_interval_secs) tuneIntervalSecs.value = snapShape.adjust_interval_secs;
+    } else {
+      tuneMode.value = "fixed";
+      tuneQpsMin.value = Math.max(1, Math.round(tuneQps.value * 0.5));
+      tuneQpsMax.value = Math.max(tuneQps.value, Math.round(tuneQps.value * 1.5));
+      tuneConcMin.value = Math.max(1, Math.round(tuneConcurrency.value * 0.5));
+      tuneConcMax.value = Math.max(tuneConcurrency.value, Math.round(tuneConcurrency.value * 2));
+    }
     initializedInputs = true;
   }
   syncLiveStream(wasLive);
@@ -1505,10 +1610,27 @@ async function applyTrafficPatch(): Promise<void> {
   if (actionBusy.value) return;
   actionBusy.value = "tune";
   try {
-    await api.patchTraffic(id.value, {
-      qps: tuneQps.value,
-      concurrency: tuneConcurrency.value,
-    });
+    if (tuneMode.value === "fixed") {
+      await api.patchTraffic(id.value, {
+        qps: tuneQps.value,
+        concurrency: tuneConcurrency.value,
+      });
+    } else {
+      const qLo = Math.min(tuneQpsMin.value, tuneQpsMax.value);
+      const qHi = Math.max(tuneQpsMin.value, tuneQpsMax.value);
+      const cLo = Math.min(tuneConcMin.value, tuneConcMax.value);
+      const cHi = Math.max(tuneConcMin.value, tuneConcMax.value);
+      await api.patchTraffic(id.value, {
+        traffic_shape: {
+          mode: tuneMode.value,
+          qps_min: run.value?.model === "closed_loop" ? null : qLo,
+          qps_max: run.value?.model === "closed_loop" ? null : qHi,
+          concurrency_min: cLo,
+          concurrency_max: cHi,
+          adjust_interval_secs: tuneIntervalSecs.value,
+        },
+      });
+    }
     toast.success("流量参数已下发");
     await refreshAll().catch(() => {});
   } finally {

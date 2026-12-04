@@ -31,9 +31,12 @@ import type {
   SampleFilters,
   SampleRow,
   SavedRequest,
+  SyncRequestsInput,
+  SyncRequestsResult,
   TenantSpec,
   TimePoint,
   TimelineEvent,
+  TrafficShapeSpec,
   Verdict,
   WindowRow,
 } from "./types";
@@ -68,6 +71,10 @@ export const api = {
       .then((r) => r.data),
   deleteCollection: (id: string) =>
     http.delete<void>(`/api/v1/collections/${id}`).then((r) => r.data),
+  syncCollectionRequests: (id: string, input: SyncRequestsInput) =>
+    http
+      .post<SyncRequestsResult>(`/api/v1/collections/${id}/sync-requests`, input)
+      .then((r) => r.data),
   exportCollections: (params?: {
     collection_id?: string;
     include_secrets?: boolean;
@@ -197,7 +204,11 @@ export const api = {
     http.post<RunView>(`/api/v1/runs/${id}/resume`).then((r) => r.data),
   patchTraffic: (
     id: string,
-    patch: { qps?: number | null; concurrency?: number | null },
+    patch: {
+      qps?: number | null;
+      concurrency?: number | null;
+      traffic_shape?: TrafficShapeSpec | null;
+    },
   ) =>
     http
       .patch<RunView>(`/api/v1/runs/${id}/traffic`, patch)

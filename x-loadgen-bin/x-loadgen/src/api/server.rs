@@ -23,8 +23,8 @@ use super::callbacks::{
 };
 use super::collections::{
     create_collection, create_request, delete_collection, delete_request, export_collections,
-    get_collection, get_request, import_collections, list_collections, update_collection,
-    update_request,
+    get_collection, get_request, import_collections, list_collections, sync_collection_requests,
+    update_collection, update_request,
 };
 use super::environments::{
     create_environment, create_tenant, delete_environment, delete_tenant, export_environments,
@@ -75,6 +75,10 @@ pub fn router(state: AppState) -> Router {
             get(get_collection)
                 .put(update_collection)
                 .delete(delete_collection),
+        )
+        .route(
+            "/api/v1/collections/{id}/sync-requests",
+            post(sync_collection_requests),
         )
         .route("/api/v1/requests", post(create_request))
         .route(
