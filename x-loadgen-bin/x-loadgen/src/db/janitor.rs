@@ -30,11 +30,20 @@ pub fn apply_for_run(paths: &DataPaths, run: &RunRecord) -> Result<()> {
 /// are logged and skipped so one bad worker file does not stop the sweep.
 pub fn sweep(paths: &DataPaths) -> Result<()> {
     let conn = super::open_central(paths)?;
+    let log_settings = super::load_log_settings(&conn);
     if let Err(err) = super::callbacks::sweep_retention(&conn) {
         warn!(error = %err, "callback delivery retention failed");
     }
     let runs = super::runs::list_runs(&conn, &[])?;
     drop(conn);
+    let active_run_ids: std::collections::HashSet<String> = runs
+        .iter()
+        .filter(|r| {
+            r.status == super::runs::STATUS_RUNNING || r.status == super::runs::STATUS_STOPPING
+        })
+        .map(|r| r.id.clone())
+        .collect();
+    crate::log::sweep_logs(paths, log_settings.retain_days, &active_run_ids);
     for run in runs {
         if let Err(err) = apply_for_run(paths, &run) {
             warn!(run_id = %run.id, error = %err, "detail retention failed");

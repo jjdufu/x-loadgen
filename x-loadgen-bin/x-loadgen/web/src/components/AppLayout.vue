@@ -29,7 +29,7 @@ import EnvironmentModal from "./modals/EnvironmentModal.vue";
 import ImportCurlModal from "./modals/ImportCurlModal.vue";
 import LoadRunnerModal from "./modals/LoadRunnerModal.vue";
 import SaveRequestModal from "./modals/SaveRequestModal.vue";
-import { canProgrammaticallyFocus, isPageVisible } from "../modules/activity";
+import { canProgrammaticallyFocus, isWindowFocused } from "../modules/activity";
 import {
   matchShortcut,
   recordingShortcutId,
@@ -79,8 +79,8 @@ function handleGlobalKeydown(e: KeyboardEvent): void {
   }
 }
 
-watch(isPageVisible, (visible) => {
-  if (visible) {
+watch(isWindowFocused, (focused) => {
+  if (focused) {
     void refreshMeta();
   }
 });
@@ -90,7 +90,7 @@ onMounted(async () => {
   await bootstrapWorkspace();
   if (disposed) return;
   metaTimer = window.setInterval(() => {
-    if (isPageVisible.value) {
+    if (isWindowFocused.value) {
       void refreshMeta();
     }
   }, 4000);

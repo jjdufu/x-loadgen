@@ -13,7 +13,7 @@
     <div
       v-else-if="loadError"
       class="flex flex-col items-center justify-center gap-3 py-14 text-sm text-muted-foreground"
-      :role="isWindowFocused ? 'alert' : 'status'"
+      :role="isWindowFocused ? 'alert' : undefined"
     >
       <span>环境加载失败：{{ loadError }}</span>
       <UiButton variant="outline" size="sm" @click="loadForm">重试</UiButton>

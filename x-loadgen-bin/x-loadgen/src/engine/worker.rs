@@ -56,7 +56,14 @@ pub struct WorkerArgs {
 pub fn run(mut args: WorkerArgs) -> Result<ExitCode> {
     args.worker_count = args.worker_count.max(1);
     let paths = DataPaths::new(args.data_dir.clone());
-    let _guard = log::init(&paths, &log::worker_prefix(&args.run_id, args.worker_index))?;
+    let log_settings =
+        crate::db::open_central(&paths).map_or_default(|conn| crate::db::load_log_settings(&conn));
+    let _guard = log::init_with_policy(
+        &paths,
+        &log::worker_prefix(&args.run_id, args.worker_index),
+        log_settings.rotate_hours,
+        log_settings.retain_days,
+    )?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

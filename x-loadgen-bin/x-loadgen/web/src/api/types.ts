@@ -23,6 +23,11 @@ export interface MetaResponse {
   running_concurrency: number;
 }
 
+export interface LogSettings {
+  rotate_hours: number;
+  retain_days: number;
+}
+
 export interface KeyValueRow {
   key: string;
   value: string;

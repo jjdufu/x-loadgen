@@ -65,6 +65,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/auth/me", get(me))
         .route("/api/v1/meta", get(meta))
         .route(
+            "/api/v1/settings/logs",
+            get(get_log_settings).put(update_log_settings),
+        )
+        .route(
             "/api/v1/collections",
             get(list_collections).post(create_collection),
         )
@@ -284,7 +288,16 @@ fn origin_matches_host(origin: &str, host: &str) -> bool {
 /// cannot be created, the database cannot be opened, or the bind fails.
 pub async fn run(args: ServeArgs) -> Result<()> {
     let prepared = prepare(args)?;
-    let _log_guard = crate::log::init(&prepared.state.paths, crate::log::serve_prefix())?;
+    let log_settings = prepared
+        .state
+        .lock_db()
+        .map_or_default(|conn| crate::db::load_log_settings(&conn));
+    let _log_guard = crate::log::init_with_policy(
+        &prepared.state.paths,
+        crate::log::serve_prefix(),
+        log_settings.rotate_hours,
+        log_settings.retain_days,
+    )?;
     let janitor_paths = prepared.state.paths.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
@@ -433,6 +446,57 @@ async fn meta(
         running_qps: totals.qps,
         running_concurrency: totals.concurrency,
     }))
+}
+
+async fn get_log_settings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<crate::db::LogSettings>, ApiError> {
+    require_ready_auth(&state, &headers)?;
+    let conn = state.lock_db()?;
+    Ok(Json(crate::db::load_log_settings(&conn)))
+}
+
+async fn update_log_settings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<crate::db::LogSettings>,
+) -> Result<Json<crate::db::LogSettings>, ApiError> {
+    require_ready_auth(&state, &headers)?;
+    if !(1..=168).contains(&payload.rotate_hours) {
+        return Err(ApiError::bad_request(
+            "invalid_input",
+            "日志压缩间隔须在 1 到 168 小时之间",
+        ));
+    }
+    if !(1..=3650).contains(&payload.retain_days) {
+        return Err(ApiError::bad_request(
+            "invalid_input",
+            "日志保留天数须在 1 到 3650 天之间",
+        ));
+    }
+    let (saved, active_run_ids) = {
+        let conn = state.lock_db()?;
+        let saved = crate::db::save_log_settings(&conn, payload)
+            .map_err(|err| ApiError::internal(err.to_string()))?;
+        let active_run_ids: std::collections::HashSet<String> =
+            crate::db::runs::list_runs(&conn, &[])
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|r| {
+                    r.status == crate::db::runs::STATUS_RUNNING
+                        || r.status == crate::db::runs::STATUS_STOPPING
+                })
+                .map(|r| r.id)
+                .collect();
+        (saved, active_run_ids)
+    };
+    crate::log::update_policy(saved.rotate_hours, saved.retain_days);
+    let paths = state.paths.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::log::sweep_logs(&paths, saved.retain_days, &active_run_ids);
+    });
+    Ok(Json(saved))
 }
 
 #[derive(Serialize)]

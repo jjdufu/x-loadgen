@@ -345,7 +345,7 @@ import {
   formatVerdictResult,
   runStatusBadgeVariant,
 } from "../helpers/format";
-import { isPageVisible, isWindowFocused } from "../modules/activity";
+import { isWindowFocused } from "../modules/activity";
 import { askConfirm } from "../modules/confirm";
 import { toast } from "../modules/toast";
 import { isMobile } from "../modules/viewport";
@@ -471,7 +471,7 @@ function loadRuns(): Promise<void> {
 }
 
 function pollRuns(): void {
-  if (!isPageVisible.value || inFlight) return;
+  if (!isWindowFocused.value || inFlight) return;
   void loadRuns();
 }
 
@@ -524,8 +524,8 @@ async function removeRun(id: string): Promise<void> {
   }
 }
 
-watch(isPageVisible, (visible) => {
-  if (visible) pollRuns();
+watch(isWindowFocused, (focused) => {
+  if (focused) pollRuns();
 });
 
 onMounted(() => {

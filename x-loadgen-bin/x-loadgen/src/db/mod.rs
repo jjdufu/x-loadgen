@@ -30,7 +30,87 @@ pub use writer::{
 use std::time::{SystemTime, SystemTimeError, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+
+/// Default log rotation interval in hours.
+pub const DEFAULT_LOG_ROTATE_HOURS: u64 = 3;
+/// Default compressed log retention period in days.
+pub const DEFAULT_LOG_RETAIN_DAYS: u64 = 15;
+
+const META_LOG_ROTATE_HOURS: &str = "log_rotate_hours";
+const META_LOG_RETAIN_DAYS: &str = "log_retain_days";
+
+/// Process log rotation and archive retention settings stored in central `meta`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LogSettings {
+    /// Rotation & gzip compression interval in hours (`1..=168`).
+    pub rotate_hours: u64,
+    /// Compressed archive retention period in days (`1..=3650`).
+    pub retain_days: u64,
+}
+
+impl Default for LogSettings {
+    fn default() -> Self {
+        Self {
+            rotate_hours: DEFAULT_LOG_ROTATE_HOURS,
+            retain_days: DEFAULT_LOG_RETAIN_DAYS,
+        }
+    }
+}
+
+/// Read log rotation and retention settings from central `meta` (falling back to defaults).
+#[must_use]
+pub fn load_log_settings(conn: &Connection) -> LogSettings {
+    let rotate_hours = read_meta_u64(conn, META_LOG_ROTATE_HOURS)
+        .filter(|v| (1..=168).contains(v))
+        .unwrap_or(DEFAULT_LOG_ROTATE_HOURS);
+    let retain_days = read_meta_u64(conn, META_LOG_RETAIN_DAYS)
+        .filter(|v| (1..=3650).contains(v))
+        .unwrap_or(DEFAULT_LOG_RETAIN_DAYS);
+    LogSettings {
+        rotate_hours,
+        retain_days,
+    }
+}
+
+/// Persist validated log rotation and retention settings into central `meta`.
+///
+/// # Errors
+///
+/// Returns an error if values are out of range or `SQLite` write fails.
+pub fn save_log_settings(conn: &Connection, settings: LogSettings) -> Result<LogSettings> {
+    if !(1..=168).contains(&settings.rotate_hours) {
+        bail!("rotate_hours must be between 1 and 168");
+    }
+    if !(1..=3650).contains(&settings.retain_days) {
+        bail!("retain_days must be between 1 and 3650");
+    }
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![META_LOG_ROTATE_HOURS, settings.rotate_hours.to_string()],
+    )
+    .context("save log_rotate_hours")?;
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![META_LOG_RETAIN_DAYS, settings.retain_days.to_string()],
+    )
+    .context("save log_retain_days")?;
+    Ok(settings)
+}
+
+fn read_meta_u64(conn: &Connection, key: &str) -> Option<u64> {
+    conn.query_row(
+        "SELECT value FROM meta WHERE key = ?1",
+        params![key],
+        |row| row.get::<_, String>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .and_then(|s| s.trim().parse::<u64>().ok())
+}
 
 use crate::db::schema::{CENTRAL_MIGRATION_V5_TO_V6, CENTRAL_SCHEMA, WORKER_SCHEMA};
 

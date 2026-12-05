@@ -931,7 +931,7 @@ import {
   formatVerdictResult,
   runStatusBadgeVariant,
 } from "../helpers/format";
-import { isPageVisible, isWindowFocused } from "../modules/activity";
+import { isWindowFocused } from "../modules/activity";
 import { askConfirm } from "../modules/confirm";
 import { toast } from "../modules/toast";
 import { openRunReplayInWorkspace } from "../stores/workspace";
@@ -1513,7 +1513,7 @@ function startLiveStream(): void {
     const source = new EventSource(`/api/v1/runs/${id.value}/events`);
     sse = source;
     source.addEventListener("stats", (ev) => {
-      if (isPageVisible.value) {
+      if (isWindowFocused.value) {
         applyStatsTick(String((ev as Event & { data?: unknown }).data ?? ""));
       }
     });
@@ -1530,7 +1530,7 @@ function startLiveStream(): void {
 function startFallbackPoll(): void {
   if (pollTimer !== null || disposed) return;
   pollTimer = window.setInterval(() => {
-    if (isPageVisible.value) void refreshAll().catch(() => {});
+    if (isWindowFocused.value) void refreshAll().catch(() => {});
   }, FALLBACK_POLL_MS);
 }
 
@@ -1565,8 +1565,8 @@ watch(id, () => {
   void loadRun();
 });
 
-watch(isPageVisible, (visible) => {
-  if (visible && isRunning.value) void refreshAll().catch(() => {});
+watch(isWindowFocused, (focused) => {
+  if (focused && isRunning.value) void refreshAll().catch(() => {});
 });
 
 function retryRefresh(): void {

@@ -18,7 +18,7 @@
       <div
         v-for="item in activeToasts"
         :key="item.id"
-        :role="isWindowFocused && item.kind === 'error' ? 'alert' : 'status'"
+        :role="isWindowFocused ? (item.kind === 'error' ? 'alert' : 'status') : undefined"
         class="pointer-events-auto flex items-start gap-3 rounded-lg border bg-popover px-4 py-3 text-popover-foreground shadow-lg"
         :class="toastBorderClass(item.kind)"
       >

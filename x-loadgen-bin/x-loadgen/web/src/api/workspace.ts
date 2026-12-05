@@ -15,6 +15,7 @@ import type {
   EnvironmentSummary,
   LoadProfile,
   LoadProfileInput,
+  LogSettings,
   MeResponse,
   MetaResponse,
   ProbeRecord,
@@ -55,6 +56,10 @@ export const api = {
       .then((r) => r.data),
   meta: (opts?: RequestOptions) =>
     http.get<MetaResponse>("/api/v1/meta", { ...opts }).then((r) => r.data),
+  getLogSettings: () =>
+    http.get<LogSettings>("/api/v1/settings/logs").then((r) => r.data),
+  updateLogSettings: (input: LogSettings) =>
+    http.put<LogSettings>("/api/v1/settings/logs", input).then((r) => r.data),
 
   // Collections & Requests
   listCollections: () =>

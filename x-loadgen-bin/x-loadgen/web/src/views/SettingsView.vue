@@ -176,6 +176,61 @@
         </UiCard>
       </div>
 
+      <!-- Card: Log Rotation & Retention -->
+      <UiCard class="p-4 sm:p-6 space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <h2 class="text-base font-semibold tracking-tight text-foreground">
+            日志策略
+          </h2>
+          <UiButton
+            variant="primary"
+            size="sm"
+            :disabled="logSaving"
+            @click="saveLogPolicy"
+          >
+            {{ logSaving ? "保存中..." : "保存" }}
+          </UiButton>
+        </div>
+
+        <form
+          class="grid grid-cols-1 gap-4 sm:grid-cols-2"
+          @submit.prevent="saveLogPolicy"
+        >
+          <div class="space-y-1.5">
+            <label
+              for="log-rotate-hours"
+              class="block text-xs font-medium text-muted-foreground"
+            >
+              压缩间隔 (小时)
+            </label>
+            <UiInput
+              id="log-rotate-hours"
+              :model-value="String(logRotateHours)"
+              type="number"
+              mono
+              placeholder="3"
+              @update:model-value="(v) => (logRotateHours = Number(v))"
+            />
+          </div>
+          <div class="space-y-1.5">
+            <label
+              for="log-retain-days"
+              class="block text-xs font-medium text-muted-foreground"
+            >
+              保留天数
+            </label>
+            <UiInput
+              id="log-retain-days"
+              :model-value="String(logRetainDays)"
+              type="number"
+              mono
+              placeholder="15"
+              @update:model-value="(v) => (logRetainDays = Number(v))"
+            />
+          </div>
+        </form>
+      </UiCard>
+
       <!-- Card 3: Keyboard Shortcut Management -->
       <UiCard class="space-y-4 p-4 sm:p-6">
         <div class="flex flex-wrap items-start justify-between gap-3">
@@ -472,6 +527,9 @@ const showNew = ref(false);
 const saving = ref(false);
 const errorField = ref<"old" | "new" | "confirm" | null>(null);
 const errorMessage = ref("");
+const logRotateHours = ref(3);
+const logRetainDays = ref(15);
+const logSaving = ref(false);
 
 function clearFieldError(field: "old" | "new" | "confirm"): void {
   if (errorField.value === field) {
@@ -546,7 +604,41 @@ onMounted(async () => {
   await refreshMeta();
   const me = await getCachedMe();
   authRequired.value = me.auth_required;
+  try {
+    const logSettings = await api.getLogSettings();
+    logRotateHours.value = logSettings.rotate_hours;
+    logRetainDays.value = logSettings.retain_days;
+  } catch {
+    // Keep defaults if settings fetch fails
+  }
 });
+
+async function saveLogPolicy(): Promise<void> {
+  const rotate = Math.trunc(Number(logRotateHours.value));
+  const retain = Math.trunc(Number(logRetainDays.value));
+  if (!Number.isFinite(rotate) || rotate < 1 || rotate > 168) {
+    toast.error("压缩间隔须在 1 到 168 小时之间");
+    return;
+  }
+  if (!Number.isFinite(retain) || retain < 1 || retain > 3650) {
+    toast.error("保留天数须在 1 到 3650 天之间");
+    return;
+  }
+  logSaving.value = true;
+  try {
+    const saved = await api.updateLogSettings({
+      rotate_hours: rotate,
+      retain_days: retain,
+    });
+    logRotateHours.value = saved.rotate_hours;
+    logRetainDays.value = saved.retain_days;
+    toast.success("日志策略已保存");
+  } catch {
+    toast.error("保存失败");
+  } finally {
+    logSaving.value = false;
+  }
+}
 
 onBeforeUnmount(() => {
   recordingShortcutId.value = null;

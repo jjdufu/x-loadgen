@@ -192,7 +192,7 @@
 
       <p
         v-if="launchBlockReason"
-        :role="isWindowFocused ? 'alert' : 'status'"
+        :role="isWindowFocused ? 'alert' : undefined"
         class="rounded-lg border border-rose-300 bg-rose-50 px-3.5 py-2 text-xs text-rose-700 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-300"
       >
         {{ launchBlockReason }}

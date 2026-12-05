@@ -11,6 +11,7 @@ export const isWindowFocused = ref<boolean>(
 
 let listenersAttached = false;
 let focusPatched = false;
+let windowBlurred = false;
 
 function readDocumentState(): {
   documentHidden: boolean;
@@ -23,8 +24,18 @@ function readDocumentState(): {
   return {
     documentHidden: document.hidden,
     visibilityState: document.visibilityState,
-    hasFocus: document.hasFocus(),
+    hasFocus: !windowBlurred && document.hasFocus(),
   };
+}
+
+function handleWindowBlur(): void {
+  windowBlurred = true;
+  syncActivityState();
+}
+
+function handleWindowFocus(): void {
+  windowBlurred = false;
+  syncActivityState();
 }
 
 function syncActivityState(): void {
@@ -59,6 +70,42 @@ function installBackgroundFocusGuard(): void {
       origSvgFocus.call(this, options);
     };
   }
+
+  if (typeof window !== "undefined" && typeof window.focus === "function") {
+    const origWindowFocus = window.focus.bind(window);
+    try {
+      window.focus = function guardedWindowFocus(): void {
+        if (!canProgrammaticallyFocus()) return;
+        origWindowFocus();
+      };
+    } catch {
+      // Ignore read-only window.focus environments
+    }
+  }
+
+  if (
+    typeof Element !== "undefined" &&
+    typeof Element.prototype.scrollIntoView === "function"
+  ) {
+    const origScrollIntoView = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = function guardedScrollIntoView(
+      arg?: boolean | ScrollIntoViewOptions,
+    ): void {
+      if (!canProgrammaticallyFocus()) return;
+      origScrollIntoView.call(this, arg);
+    };
+  }
+
+  if (
+    typeof HTMLDialogElement !== "undefined" &&
+    typeof HTMLDialogElement.prototype.showModal === "function"
+  ) {
+    const origShowModal = HTMLDialogElement.prototype.showModal;
+    HTMLDialogElement.prototype.showModal = function guardedShowModal(): void {
+      if (!canProgrammaticallyFocus()) return;
+      origShowModal.call(this);
+    };
+  }
 }
 
 export function initActivityMonitor(): void {
@@ -66,14 +113,15 @@ export function initActivityMonitor(): void {
   installBackgroundFocusGuard();
   if (listenersAttached) return;
   listenersAttached = true;
+  windowBlurred = false;
   syncActivityState();
   document.addEventListener("visibilitychange", syncActivityState, {
     passive: true,
   });
-  window.addEventListener("focus", syncActivityState, { passive: true });
-  window.addEventListener("blur", syncActivityState, { passive: true });
-  window.addEventListener("pageshow", syncActivityState, { passive: true });
-  window.addEventListener("pagehide", syncActivityState, { passive: true });
+  window.addEventListener("focus", handleWindowFocus, { passive: true });
+  window.addEventListener("blur", handleWindowBlur, { passive: true });
+  window.addEventListener("pageshow", handleWindowFocus, { passive: true });
+  window.addEventListener("pagehide", handleWindowBlur, { passive: true });
 }
 
 /**
