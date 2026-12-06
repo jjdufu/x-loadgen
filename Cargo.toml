@@ -23,6 +23,7 @@ x-loadgen-mockgw = { version = "0.8.4", path = "x-loadgen-bin/x-loadgen-mockgw" 
 
 anyhow = "1.0"
 base64 = "0.23"
+mimalloc = { version = "0.1", default-features = false }
 clap = { version = "4", features = ["derive", "env"] }
 futures = "0.3"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "gzip", "rustls", "blocking"] }

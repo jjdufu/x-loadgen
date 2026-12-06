@@ -11,8 +11,8 @@ use tracing::{info, warn};
 
 use crate::db::runs::{self, get_run, get_run_control};
 use crate::db::{
-    CheckpointUpdate, DataPaths, DetailWriter, WriterConfig, import_pending_dir, open_central,
-    open_worker_connection,
+    CheckpointUpdate, DataPaths, DetailWriter, WriterConfig, import_pending_dir,
+    open_central_readonly, open_worker_connection,
 };
 use crate::engine::cluster::{
     LiveSnapshot, WorkerWindowRecord, apply_worker_split, histogram_to_b64,
@@ -48,6 +48,13 @@ pub struct WorkerArgs {
     pub last_completed_window: i64,
 }
 
+/// How often the dedicated control thread polls `run_control`.
+const CONTROL_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Persist `timeseries_json` to SQLite every N 1-second checkpoint ticks
+/// (plus at window boundaries and worker exit).
+const TIMESERIES_CHECKPOINT_TICKS: u64 = 15;
+
 /// Entry point for `x-loadgen worker`.
 ///
 /// # Errors
@@ -57,7 +64,7 @@ pub fn run(mut args: WorkerArgs) -> Result<ExitCode> {
     args.worker_count = args.worker_count.max(1);
     let paths = DataPaths::new(args.data_dir.clone());
     let log_settings =
-        crate::db::open_central(&paths).map_or_default(|conn| crate::db::load_log_settings(&conn));
+        open_central_readonly(&paths).map_or_default(|conn| crate::db::load_log_settings(&conn));
     let _guard = log::init_with_policy(
         &paths,
         &log::worker_prefix(&args.run_id, args.worker_index),
@@ -77,6 +84,7 @@ struct WorkerWindow {
     run_id: String,
     worker_index: u32,
     worker_count: u32,
+    mode_loop: bool,
     snapshot: RunSnapshot,
     executor: Arc<HttpExecutor>,
     plan: Arc<ExecutePlan>,
@@ -86,6 +94,8 @@ struct WorkerWindow {
     traffic: Arc<LiveTraffic>,
     cancel: CancellationToken,
     window_index: Arc<AtomicI64>,
+    control_thread: Option<std::thread::JoinHandle<()>>,
+    live_task: Option<tokio::task::JoinHandle<()>>,
     start_window: i64,
     completed_rounds: u64,
     partial_elapsed_ms: u64,
@@ -103,9 +113,9 @@ async fn run_async(paths: &DataPaths, args: &WorkerArgs) -> Result<()> {
         info!("stop signal received; draining");
         signal_cancel.cancel();
     });
-    spawn_background(&ctx);
+    spawn_background(&mut ctx)?;
     run_worker_windows(&ctx).await?;
-    finish_worker(&mut ctx);
+    finish_worker(&mut ctx).await;
     Ok(())
 }
 
@@ -113,7 +123,7 @@ fn prepare_worker(paths: &DataPaths, args: &WorkerArgs) -> Result<WorkerWindow> 
     let run_id = args.run_id.as_str();
     let worker_index = args.worker_index;
     let worker_count = args.worker_count;
-    let central = open_central(paths)?;
+    let central = open_central_readonly(paths)?;
     let record = get_run(&central, run_id)?;
     let snapshot: RunSnapshot =
         serde_json::from_str(&record.snapshot_json).context("parse run snapshot")?;
@@ -147,7 +157,17 @@ fn prepare_worker(paths: &DataPaths, args: &WorkerArgs) -> Result<WorkerWindow> 
         restore_checkpoint(&metrics, &checkpoint);
     }
 
-    let writer = DetailWriter::start(paths, run_id, worker_index, WriterConfig::default())?;
+    let writer = DetailWriter::start(
+        paths,
+        run_id,
+        worker_index,
+        WriterConfig {
+            detail_retain_days: snapshot.template.detail_retain_days,
+            detail_retain_rows: snapshot.template.detail_retain_rows,
+            worker_count,
+            ..WriterConfig::default()
+        },
+    )?;
     let raw_sink: Arc<dyn crate::engine::SampleSink> = Arc::new(writer.handle());
     let sink: Option<Arc<dyn crate::engine::SampleSink>> = if let Some(rate) =
         snapshot.template.detail_sample_rate
@@ -157,7 +177,8 @@ fn prepare_worker(paths: &DataPaths, args: &WorkerArgs) -> Result<WorkerWindow> 
     } else {
         Some(raw_sink)
     };
-    let (total_qps, total_conc) = traffic_from_record(&snapshot, &record_now(paths, run_id)?);
+    let (total_qps, total_conc) = traffic_from_record(&snapshot, &record);
+    let mode_loop = record.mode == "loop";
     // `current_qps` / `current_concurrency` are always run-wide totals
     // (`per_process` was already multiplied out by `effective_total_*`), so
     // every worker takes its share regardless of `qps_mode`. Splitting only in
@@ -169,6 +190,7 @@ fn prepare_worker(paths: &DataPaths, args: &WorkerArgs) -> Result<WorkerWindow> 
         run_id: run_id.to_string(),
         worker_index,
         worker_count,
+        mode_loop,
         snapshot,
         executor,
         plan,
@@ -181,6 +203,8 @@ fn prepare_worker(paths: &DataPaths, args: &WorkerArgs) -> Result<WorkerWindow> 
         }),
         cancel: CancellationToken::new(),
         window_index: Arc::new(AtomicI64::new(start_window)),
+        control_thread: None,
+        live_task: None,
         start_window,
         completed_rounds,
         partial_elapsed_ms,
@@ -228,24 +252,27 @@ fn resolve_worker_resume(
     )
 }
 
-fn spawn_background(ctx: &WorkerWindow) {
+fn spawn_background(ctx: &mut WorkerWindow) -> Result<()> {
     let control_cancel = ctx.cancel.clone();
     let control_traffic = Arc::clone(&ctx.traffic);
     let control_paths = ctx.paths.clone();
     let control_run = ctx.run_id.clone();
     let worker_index = ctx.worker_index;
     let worker_count = ctx.worker_count;
-    tokio::spawn(async move {
-        poll_control(
-            control_paths,
-            control_run,
-            worker_index,
-            worker_count,
-            control_traffic,
-            control_cancel,
-        )
-        .await;
-    });
+    let control_thread = std::thread::Builder::new()
+        .name(format!("x-loadgen-ctrl-w{worker_index:02}"))
+        .spawn(move || {
+            poll_control(
+                &control_paths,
+                &control_run,
+                worker_index,
+                worker_count,
+                &control_traffic,
+                &control_cancel,
+            );
+        })
+        .context("spawn worker control thread")?;
+    ctx.control_thread = Some(control_thread);
 
     let live_cancel = ctx.cancel.clone();
     let live_metrics = Arc::clone(&ctx.metrics);
@@ -254,43 +281,72 @@ fn spawn_background(ctx: &WorkerWindow) {
     let live_run = ctx.run_id.clone();
     let live_window = Arc::clone(&ctx.window_index);
     let live_writer = Arc::clone(&ctx.writer);
-    tokio::spawn(async move {
+    let live_task = tokio::spawn(async move {
+        let mut tick: u64 = 0;
         loop {
             let window_index = live_window.load(Ordering::Relaxed);
-            publish_live(
-                &live_paths,
-                &live_run,
-                worker_index,
-                &live_metrics,
-                &live_traffic,
-                window_index,
-            );
-            // Keep the persisted checkpoint fresh (the writer stores it once a
-            // second) so a hard kill mid-window loses at most ~1 s of stats.
-            publish_checkpoint(&live_writer, &live_metrics, window_index);
+            let include_timeseries = tick.is_multiple_of(TIMESERIES_CHECKPOINT_TICKS);
+            tick = tick.saturating_add(1);
+            let paths = live_paths.clone();
+            let run_id = live_run.clone();
+            let metrics = Arc::clone(&live_metrics);
+            let traffic = Arc::clone(&live_traffic);
+            let writer = Arc::clone(&live_writer);
+            let _ = tokio::task::spawn_blocking(move || {
+                flush_worker_state(
+                    &paths,
+                    &run_id,
+                    worker_index,
+                    &metrics,
+                    &traffic,
+                    &writer,
+                    window_index,
+                    include_timeseries,
+                );
+            })
+            .await;
             tokio::select! {
                 () = live_cancel.cancelled() => break,
                 () = tokio::time::sleep(Duration::from_secs(1)) => {}
             }
         }
     });
+    ctx.live_task = Some(live_task);
+    Ok(())
 }
 
-fn finish_worker(ctx: &mut WorkerWindow) {
+async fn finish_worker(ctx: &mut WorkerWindow) {
     ctx.cancel.cancel();
-    publish_live(
-        &ctx.paths,
-        &ctx.run_id,
-        ctx.worker_index,
-        &ctx.metrics,
-        &ctx.traffic,
-        ctx.window_index.load(Ordering::Relaxed),
-    );
-    publish_checkpoint(
-        &ctx.writer,
-        &ctx.metrics,
-        ctx.window_index.load(Ordering::Relaxed),
-    );
+    if let Some(control) = ctx.control_thread.take() {
+        control.thread().unpark();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = control.join();
+        })
+        .await;
+    }
+    if let Some(live_task) = ctx.live_task.take() {
+        let _ = live_task.await;
+    }
+    let paths = ctx.paths.clone();
+    let run_id = ctx.run_id.clone();
+    let worker_index = ctx.worker_index;
+    let metrics = Arc::clone(&ctx.metrics);
+    let traffic = Arc::clone(&ctx.traffic);
+    let writer = Arc::clone(&ctx.writer);
+    let window_index = ctx.window_index.load(Ordering::Relaxed);
+    let _ = tokio::task::spawn_blocking(move || {
+        flush_worker_state(
+            &paths,
+            &run_id,
+            worker_index,
+            &metrics,
+            &traffic,
+            &writer,
+            window_index,
+            true,
+        );
+    })
+    .await;
     // WriterHandle clones keep the write thread's channel open. Drop the
     // worker-owned sink before joining so close() can observe disconnect,
     // and close() itself also stops the thread if any handle is still held.
@@ -308,8 +364,7 @@ fn finish_worker(ctx: &mut WorkerWindow) {
 }
 
 async fn run_worker_windows(ctx: &WorkerWindow) -> Result<()> {
-    let mode_loop = record_now(&ctx.paths, &ctx.run_id)?.mode == "loop";
-    let total_rounds = if mode_loop {
+    let total_rounds = if ctx.mode_loop {
         ctx.snapshot.template.rounds.map(as_u64)
     } else {
         Some(1)
@@ -383,7 +438,7 @@ async fn run_worker_windows(ctx: &WorkerWindow) -> Result<()> {
             &before,
             &after,
         );
-        publish_checkpoint(&ctx.writer, &ctx.metrics, index);
+        publish_checkpoint_blocking(&ctx.writer, &ctx.metrics, index, true).await;
         ctx.metrics.reset_window_histogram();
         if let Err(err) = join_res {
             warn!(error = %err, "worker window join failed");
@@ -443,11 +498,6 @@ fn record_window(
     }
 }
 
-fn record_now(paths: &DataPaths, run_id: &str) -> Result<runs::RunRecord> {
-    let conn = open_central(paths)?;
-    Ok(get_run(&conn, run_id)?)
-}
-
 fn traffic_from_record(snapshot: &RunSnapshot, record: &runs::RunRecord) -> (u64, u64) {
     let qps = record
         .current_qps
@@ -470,33 +520,43 @@ fn split_value(total: u64, index: u32, count: u32, total_mode: bool) -> u64 {
     }
 }
 
-async fn poll_control(
-    paths: DataPaths,
-    run_id: String,
+fn poll_control(
+    paths: &DataPaths,
+    run_id: &str,
     worker_index: u32,
     worker_count: u32,
-    traffic: Arc<LiveTraffic>,
-    cancel: CancellationToken,
+    traffic: &LiveTraffic,
+    cancel: &CancellationToken,
 ) {
+    let mut conn: Option<rusqlite::Connection> = None;
     loop {
-        tokio::select! {
-            () = cancel.cancelled() => return,
-            () = tokio::time::sleep(Duration::from_millis(100)) => {}
+        if cancel.is_cancelled() {
+            return;
         }
-        if !paths.central_db().is_file() || !paths.run_dir(&run_id).is_dir() {
+        std::thread::park_timeout(CONTROL_POLL_INTERVAL);
+        if cancel.is_cancelled() {
+            return;
+        }
+        if !paths.central_db().is_file() || !paths.run_dir(run_id).is_dir() {
             cancel.cancel();
             return;
         }
-        let Ok(conn) = open_central(&paths) else {
+        if conn.is_none() {
+            conn = open_central_readonly(paths).ok();
+        }
+        let Some(db) = conn.as_ref() else {
             continue;
         };
-        let control = match get_run_control(&conn, &run_id) {
+        let control = match get_run_control(db, run_id) {
             Ok(control) => control,
             Err(crate::db::StoreError::NotFound(_)) => {
                 cancel.cancel();
                 return;
             }
-            Err(_) => continue,
+            Err(_) => {
+                conn = None;
+                continue;
+            }
         };
         if control.stop_flag {
             cancel.cancel();
@@ -514,20 +574,27 @@ async fn poll_control(
     }
 }
 
-fn publish_live(
+#[allow(clippy::too_many_arguments)]
+fn flush_worker_state(
     paths: &DataPaths,
     run_id: &str,
     worker_index: u32,
     metrics: &crate::engine::Metrics,
     traffic: &LiveTraffic,
+    writer: &std::sync::Mutex<Option<DetailWriter>>,
     window_index: i64,
+    include_timeseries: bool,
 ) {
     let counters = metrics.counters();
     let (p50, p95, p99, max) = metrics.percentiles_us();
-    let histogram_b64 = metrics
-        .histogram_blob()
-        .ok()
-        .map(|blob| histogram_to_b64(&blob));
+    let blob = metrics.histogram_blob().ok();
+    let histogram_b64 = blob.as_deref().map(histogram_to_b64);
+    let timeseries = metrics.timeseries_slots();
+    let timeseries_json = if include_timeseries {
+        serde_json::to_string(&timeseries).ok()
+    } else {
+        None
+    };
     let snap = LiveSnapshot {
         ts: crate::engine::unix_now_ms(),
         window_index,
@@ -547,21 +614,53 @@ fn publish_live(
         max_us: max,
         histogram_b64,
         missed_sends: counters.missed_sends,
-        timeseries: metrics.timeseries_slots(),
+        timeseries,
     };
     if let Err(err) = write_atomic_json(&paths.worker_live(run_id, worker_index), &snap) {
         warn!(error = %err, "write live snapshot failed");
     }
+    let counters_json = serde_json::to_string(&counters).unwrap_or_else(|_| "{}".into());
+    if let Some(writer) = writer
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+    {
+        writer.publish_checkpoint(CheckpointUpdate {
+            window_index: Some(window_index),
+            counters_json,
+            histogram_blob: blob,
+            timeseries_json,
+        });
+    }
+}
+
+async fn publish_checkpoint_blocking(
+    writer: &Arc<std::sync::Mutex<Option<DetailWriter>>>,
+    metrics: &Arc<crate::engine::Metrics>,
+    window_index: i64,
+    include_timeseries: bool,
+) {
+    let writer = Arc::clone(writer);
+    let metrics = Arc::clone(metrics);
+    let _ = tokio::task::spawn_blocking(move || {
+        publish_checkpoint(&writer, &metrics, window_index, include_timeseries);
+    })
+    .await;
 }
 
 fn publish_checkpoint(
     writer: &std::sync::Mutex<Option<DetailWriter>>,
     metrics: &crate::engine::Metrics,
     window_index: i64,
+    include_timeseries: bool,
 ) {
     let counters_json = serde_json::to_string(&metrics.counters()).unwrap_or_else(|_| "{}".into());
     let blob = metrics.histogram_blob().ok();
-    let timeseries_json = serde_json::to_string(&metrics.timeseries_slots()).ok();
+    let timeseries_json = if include_timeseries {
+        serde_json::to_string(&metrics.timeseries_slots()).ok()
+    } else {
+        None
+    };
     if let Some(writer) = writer
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)

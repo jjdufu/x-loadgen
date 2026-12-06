@@ -153,7 +153,7 @@ pub fn parse_pending(bytes: &[u8], worker_index: u32) -> Result<Vec<Sample>> {
 
 pub(crate) fn insert_samples(conn: &Connection, samples: &[Sample]) -> Result<()> {
     let mut stmt = conn
-        .prepare(
+        .prepare_cached(
             "INSERT OR IGNORE INTO samples (
                 seq, start_unix_ms, end_unix_ms, latency_us, protocol, http_method,
                 product_id, product_name, request_index, http_status, success, expected,

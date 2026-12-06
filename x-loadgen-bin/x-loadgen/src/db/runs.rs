@@ -792,19 +792,18 @@ pub struct RunControl {
 ///
 /// Returns not-found when the row is missing, or a storage error.
 pub fn get_run_control(conn: &Connection, run_id: &str) -> Result<RunControl, StoreError> {
-    conn.query_row(
+    let mut stmt = conn.prepare_cached(
         "SELECT stop_flag, qps, concurrency, epoch FROM run_control WHERE run_id = ?1",
-        params![run_id],
-        |row| {
-            let flag: i64 = row.get(0)?;
-            Ok(RunControl {
-                stop_flag: flag != 0,
-                qps: row.get(1)?,
-                concurrency: row.get(2)?,
-                epoch: row.get(3)?,
-            })
-        },
-    )
+    )?;
+    stmt.query_row(params![run_id], |row| {
+        let flag: i64 = row.get(0)?;
+        Ok(RunControl {
+            stop_flag: flag != 0,
+            qps: row.get(1)?,
+            concurrency: row.get(2)?,
+            epoch: row.get(3)?,
+        })
+    })
     .optional()?
     .ok_or_else(|| StoreError::not_found(format!("run_control for {run_id} not found")))
 }

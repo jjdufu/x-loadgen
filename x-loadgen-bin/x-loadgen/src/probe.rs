@@ -26,8 +26,8 @@ use crate::db::{StoreError, TraceEcho};
 use crate::engine::mazbri::{build_gateway_request, decode_error_class, unix_now_secs};
 use crate::engine::snapshot::{ExecutionRequest, ExecutionTarget, compile_single_request_target};
 use crate::engine::transport::{
-    PreparedRequest, RequestIds, Weighted, active_kv_pairs, build_client_for_tls, join_url,
-    pick_weighted, render_http_call,
+    CachedGatewayBody, PreparedRequest, RequestIds, Weighted, active_kv_pairs,
+    build_client_for_tls, join_url, pick_weighted, render_http_call,
 };
 use crate::expect::{DetailedCheckResult, Judge, TransportExpect, eval_checks_detailed, judge};
 use crate::vars::{RuntimeVars, render_str, unresolved_tokens};
@@ -197,7 +197,7 @@ pub async fn run_probe(
     let transport_expect = TransportExpect::parse(&exec_req.assertions.expect_transport)
         .unwrap_or(TransportExpect::Ok);
 
-    let prepared = PreparedRequest {
+    let mut prepared = PreparedRequest {
         product_id_template: exec_req.mazbri.product_id.clone(),
         method,
         endpoint_template: exec_req.endpoint.clone(),
@@ -214,7 +214,12 @@ pub async fn run_probe(
         captures: exec_req.captures.clone(),
         custom_client: None,
         mazbri_mode: None,
+        static_gateway_body: CachedGatewayBody::Dynamic,
+        static_gateway_plaintext: None,
     };
+    if exec_req.protocol == PROTOCOL_MAZBRI {
+        prepared.init_mazbri_cache();
+    }
 
     let runtime = RuntimeVars::for_index(seq).with_captures(captures);
     let unresolved = collect_unresolved(exec_req, target.gateway_base_url.as_deref(), &runtime);

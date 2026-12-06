@@ -139,6 +139,21 @@ pub fn open_central(paths: &DataPaths) -> Result<Connection> {
     Ok(conn)
 }
 
+/// Open an existing central database in read-only autocommit mode (used by
+/// worker processes so they never take write/schema locks on `loadgen.sqlite`).
+///
+/// # Errors
+///
+/// Returns an error if the central database does not exist or cannot be opened.
+pub fn open_central_readonly(paths: &DataPaths) -> Result<Connection> {
+    let path = paths.central_db();
+    let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .with_context(|| format!("open central database read-only {}", path.display()))?;
+    conn.busy_timeout(std::time::Duration::from_millis(5000))
+        .context("busy_timeout")?;
+    Ok(conn)
+}
+
 /// Open (or create) a worker database, apply PRAGMAs, create the schema, and
 /// record `worker_meta` when the table is empty.
 ///
@@ -199,7 +214,7 @@ pub fn open_existing_worker(
     Ok(Some(conn))
 }
 
-/// WAL, `synchronous=NORMAL`, foreign keys, and a 5 second busy timeout.
+/// WAL, 64 MiB `journal_size_limit`, `synchronous=NORMAL`, foreign keys, and a 5 second busy timeout.
 ///
 /// # Errors
 ///
@@ -207,6 +222,8 @@ pub fn open_existing_worker(
 pub fn apply_pragmas(conn: &Connection) -> Result<()> {
     conn.pragma_update(None, "journal_mode", "WAL")
         .context("PRAGMA journal_mode=WAL")?;
+    conn.pragma_update(None, "journal_size_limit", 67_108_864_i64)
+        .context("PRAGMA journal_size_limit=67108864")?;
     conn.pragma_update(None, "synchronous", "NORMAL")
         .context("PRAGMA synchronous=NORMAL")?;
     conn.pragma_update(None, "foreign_keys", "ON")
@@ -581,7 +598,7 @@ mod tests {
             batch_size: 50,
             flush_interval: Duration::from_millis(20),
             checkpoint_interval: Duration::from_secs(1),
-            fail_commits: false,
+            ..WriterConfig::default()
         }
     }
 
@@ -803,5 +820,62 @@ mod tests {
             envs.iter().all(|e| e.is_global),
             "partial environment import must roll back non-global envs, got {envs:?}"
         );
+    }
+
+    #[test]
+    fn writer_checkpoint_updates_in_place_and_preserves_timeseries() {
+        let tmp = TempDir::new("cp-inplace");
+        let paths = tmp.paths();
+        let mut cfg = fast_config();
+        cfg.checkpoint_interval = Duration::from_millis(30);
+        let writer = DetailWriter::start(&paths, "run-cp", 0, cfg).expect("start");
+        writer.publish_checkpoint(super::CheckpointUpdate {
+            window_index: Some(0),
+            counters_json: r#"{"samples":10}"#.into(),
+            histogram_blob: Some(vec![1, 2, 3]),
+            timeseries_json: Some(r#"[{"unix_sec":100,"samples":10}]"#.into()),
+        });
+        thread::sleep(Duration::from_millis(60));
+        writer.publish_checkpoint(super::CheckpointUpdate {
+            window_index: Some(1),
+            counters_json: r#"{"samples":25}"#.into(),
+            histogram_blob: Some(vec![4, 5]),
+            timeseries_json: None,
+        });
+        writer.close().expect("close");
+
+        let conn = open_worker_connection(&paths, "run-cp", 0).expect("open");
+        assert_eq!(checkpoint_count(&conn), 1);
+        let latest = super::runs::latest_worker_checkpoint(&conn)
+            .expect("query cp")
+            .expect("cp exists");
+        assert_eq!(latest.window_index, Some(1));
+        assert_eq!(latest.counters_json, r#"{"samples":25}"#);
+        assert_eq!(latest.histogram_blob.as_deref(), Some(&[4_u8, 5][..]));
+        assert_eq!(
+            latest.timeseries_json.as_deref(),
+            Some(r#"[{"unix_sec":100,"samples":10}]"#)
+        );
+    }
+
+    #[test]
+    fn writer_incrementally_trims_surplus_rows_to_shard_quota() {
+        let tmp = TempDir::new("writer-trim");
+        let paths = tmp.paths();
+        let mut cfg = fast_config();
+        cfg.detail_retain_rows = Some(40);
+        cfg.worker_count = 2; // shard quota = 20
+        let writer = DetailWriter::start(&paths, "run-trim", 0, cfg).expect("start");
+        for i in 1..=120 {
+            assert!(writer.try_send(sample(i, "trim-p")));
+        }
+        assert_eq!(writer.dropped_details(), 0);
+        writer.close().expect("close");
+        let conn = open_worker_connection(&paths, "run-trim", 0).expect("open");
+        assert_eq!(sample_count(&conn), 20);
+        let min_seq: i64 = conn
+            .query_row("SELECT MIN(seq) FROM samples", [], |r| r.get(0))
+            .expect("min seq");
+        assert_eq!(min_seq, 101);
     }
 }

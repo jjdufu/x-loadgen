@@ -4,7 +4,8 @@ use crate::capture;
 use crate::db::Sample;
 use crate::engine::metrics::OutcomeClass;
 use crate::engine::transport::{
-    ExecOutcome, RequestCtx, RequestExecutor, SelectionMode, Weighted, pick_with_mode,
+    ExecOutcome, RequestCtx, RequestExecutor, SelectionMode, Weighted, cumulative_weights,
+    pick_with_mode,
 };
 
 /// Static description of a request item used when recording a sample.
@@ -24,10 +25,36 @@ pub struct TenantChoice {
 /// Inputs for a single execution (shared across a window).
 pub struct ExecutePlan {
     pub products: Vec<Weighted<ProductChoice>>,
+    pub product_cum_weights: Vec<u64>,
     pub tenants: Vec<Weighted<TenantChoice>>,
+    pub tenant_cum_weights: Vec<u64>,
     pub expected_reasons: Vec<String>,
     pub request_selection: SelectionMode,
     pub tenant_selection: SelectionMode,
+}
+
+impl ExecutePlan {
+    /// Build an execution plan and precompute cumulative weight tables.
+    #[must_use]
+    pub fn new(
+        products: Vec<Weighted<ProductChoice>>,
+        tenants: Vec<Weighted<TenantChoice>>,
+        expected_reasons: Vec<String>,
+        request_selection: SelectionMode,
+        tenant_selection: SelectionMode,
+    ) -> Self {
+        let product_cum_weights = cumulative_weights(&products);
+        let tenant_cum_weights = cumulative_weights(&tenants);
+        Self {
+            products,
+            product_cum_weights,
+            tenants,
+            tenant_cum_weights,
+            expected_reasons,
+            request_selection,
+            tenant_selection,
+        }
+    }
 }
 
 /// Outcome of [`execute_one`] ready to be recorded.
@@ -44,19 +71,29 @@ pub async fn execute_one(
     executor: &dyn RequestExecutor,
     index: u64,
 ) -> Executed {
-    let product = pick_with_mode(index, &plan.products, plan.request_selection)
-        .cloned()
-        .unwrap_or(ProductChoice {
-            request_key: "default".into(),
-            product_id: "default".into(),
-            product_name: None,
-        });
+    let product = pick_with_mode(
+        index,
+        &plan.products,
+        &plan.product_cum_weights,
+        plan.request_selection,
+    )
+    .cloned()
+    .unwrap_or(ProductChoice {
+        request_key: "default".into(),
+        product_id: "default".into(),
+        product_name: None,
+    });
     let tenant_seed = match plan.tenant_selection {
         SelectionMode::RoundRobin => index,
         _ => index.wrapping_mul(0x9E37_79B9_7F4A_7C15),
     };
-    let tenant_name = pick_with_mode(tenant_seed, &plan.tenants, plan.tenant_selection)
-        .map(|tenant| tenant.name.clone());
+    let tenant_name = pick_with_mode(
+        tenant_seed,
+        &plan.tenants,
+        &plan.tenant_cum_weights,
+        plan.tenant_selection,
+    )
+    .map(|tenant| tenant.name.clone());
     let ctx = RequestCtx {
         index,
         request_key: product.request_key.clone(),

@@ -37,6 +37,8 @@ RUN cargo build --release --locked -p x-loadgen \
 FROM debian:trixie-slim AS runtime
 ENV DEBIAN_FRONTEND=noninteractive
 ENV TZ=Asia/Shanghai
+ENV MIMALLOC_PURGE_DELAY=1000
+ENV MIMALLOC_PURGE_DECOMMITS=1
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates tzdata tini \
     && rm -rf /var/lib/apt/lists/* \

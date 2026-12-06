@@ -119,8 +119,8 @@ impl RequestExecutor for MockExecutor {
 }
 
 fn plan() -> Arc<ExecutePlan> {
-    Arc::new(ExecutePlan {
-        products: vec![Weighted {
+    Arc::new(ExecutePlan::new(
+        vec![Weighted {
             weight: 1,
             value: ProductChoice {
                 request_key: "req-1".into(),
@@ -128,14 +128,14 @@ fn plan() -> Arc<ExecutePlan> {
                 product_name: Some("pay".into()),
             },
         }],
-        tenants: vec![Weighted {
+        vec![Weighted {
             weight: 1,
             value: TenantChoice { name: "t".into() },
         }],
-        expected_reasons: Vec::new(),
-        request_selection: super::SelectionMode::WeightedDeterministic,
-        tenant_selection: super::SelectionMode::WeightedDeterministic,
-    })
+        Vec::new(),
+        super::SelectionMode::WeightedDeterministic,
+        super::SelectionMode::WeightedDeterministic,
+    ))
 }
 
 fn config(requests: u64, concurrency: u64, delay_unused: Duration) -> EngineConfig {
@@ -357,8 +357,8 @@ async fn two_engines_do_not_share_metrics_or_queues() {
     let left = EngineHandle::start(config(40, 4, Duration::ZERO), left_exec, left_sink.clone())
         .expect("left");
     let mut right_cfg = config(15, 4, Duration::ZERO);
-    right_cfg.plan = Arc::new(ExecutePlan {
-        products: vec![Weighted {
+    right_cfg.plan = Arc::new(ExecutePlan::new(
+        vec![Weighted {
             weight: 1,
             value: ProductChoice {
                 request_key: "req-right".into(),
@@ -366,11 +366,11 @@ async fn two_engines_do_not_share_metrics_or_queues() {
                 product_name: None,
             },
         }],
-        tenants: vec![],
-        expected_reasons: Vec::new(),
-        request_selection: super::SelectionMode::WeightedDeterministic,
-        tenant_selection: super::SelectionMode::WeightedDeterministic,
-    });
+        vec![],
+        Vec::new(),
+        super::SelectionMode::WeightedDeterministic,
+        super::SelectionMode::WeightedDeterministic,
+    ));
     let right = EngineHandle::start(right_cfg, right_exec, right_sink.clone()).expect("right");
     let left_snap = left.join().await.expect("left join");
     let right_snap = right.join().await.expect("right join");
@@ -578,4 +578,25 @@ fn failure_body_is_truncated_on_a_char_boundary() {
     assert!(cut.len() <= MAX_FAILURE_BODY_BYTES);
     assert!(cut.len() > MAX_FAILURE_BODY_BYTES - 3);
     assert!(cut.chars().all(|c| c == '错'));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn joinset_reaps_completed_tasks_when_below_concurrency_cap() {
+    // Keep in_flight well below concurrency (64) so wait_for_slot never blocks;
+    // without non-blocking reaping at the top of run_window, JoinSet::len()
+    // would grow linearly to 1_200.
+    let executor = Arc::new(MockExecutor::new(Duration::from_micros(200)));
+    let mut cfg = config(1_200, 64, Duration::ZERO);
+    cfg.model = EngineModel::OpenLoop;
+    cfg.qps = Some(2_000);
+    let handle = EngineHandle::start(cfg, executor, Arc::new(NullSink)).expect("start");
+    let metrics = handle.metrics();
+    let snapshot = handle.join().await.expect("join");
+    assert_eq!(snapshot.samples, 1_200);
+    let peak_cells = metrics.peak_task_set_len();
+    assert!(
+        peak_cells <= 64,
+        "JoinSet retained completed task cells: peak_task_set_len={peak_cells} (peak_in_flight={})",
+        snapshot.peak_in_flight
+    );
 }

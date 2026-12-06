@@ -26,7 +26,13 @@ use crate::engine::metrics::unix_now_ms;
 use crate::engine::snapshot::{ExecutionRequest, ExecutionTarget};
 use crate::expect::{FieldCheck, Judge, TransportExpect, judge};
 use crate::http::{HttpClientOptions, build_http_client};
-use crate::vars::{RuntimeVars, render_str};
+use crate::vars::{RuntimeVars, has_runtime_tokens, render_str};
+
+fn hash_seed(seed: u64) -> u64 {
+    let mut x = seed.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x ^= x >> 32;
+    x
+}
 
 /// Deterministic weighted pick. `seed` is the request index (`next_index`).
 #[must_use]
@@ -35,9 +41,7 @@ pub fn mix_request_seed(seed: u64, weights: &[u64]) -> usize {
     if total == 0 || weights.is_empty() {
         return 0;
     }
-    let mut x = seed.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    x ^= x >> 32;
-    let r = x % total;
+    let r = hash_seed(seed) % total;
     let mut acc = 0_u64;
     for (index, weight) in weights.iter().enumerate() {
         acc = acc.saturating_add(*weight);
@@ -241,20 +245,51 @@ impl SelectionMode {
     }
 }
 
-/// Pick an item using [`mix_request_seed`].
+/// Precompute inclusive prefix sums of `item.weight.max(1)` for `O(log N)` weighted picks.
+#[must_use]
+pub fn cumulative_weights<T>(items: &[Weighted<T>]) -> Vec<u64> {
+    let mut acc = 0_u64;
+    items
+        .iter()
+        .map(|item| {
+            acc = acc.saturating_add(item.weight.max(1));
+            acc
+        })
+        .collect()
+}
+
+/// Pick an item using deterministic hash mixing without allocating a temporary weight slice.
 #[must_use]
 pub fn pick_weighted<T>(seed: u64, items: &[Weighted<T>]) -> Option<&T> {
     if items.is_empty() {
         return None;
     }
-    let weights: Vec<u64> = items.iter().map(|item| item.weight.max(1)).collect();
-    let index = mix_request_seed(seed, &weights);
-    items.get(index).map(|item| &item.value)
+    let total: u64 = items
+        .iter()
+        .map(|item| item.weight.max(1))
+        .fold(0_u64, u64::saturating_add);
+    if total == 0 {
+        return Some(&items[0].value);
+    }
+    let r = hash_seed(seed) % total;
+    let mut acc = 0_u64;
+    for item in items {
+        acc = acc.saturating_add(item.weight.max(1));
+        if r < acc {
+            return Some(&item.value);
+        }
+    }
+    items.last().map(|item| &item.value)
 }
 
-/// Pick an item from `items` according to [`SelectionMode`].
+/// Pick an item from `items` according to [`SelectionMode`] using precomputed `cum_weights`.
 #[must_use]
-pub fn pick_with_mode<T>(seed: u64, items: &[Weighted<T>], mode: SelectionMode) -> Option<&T> {
+pub fn pick_with_mode<'a, T>(
+    seed: u64,
+    items: &'a [Weighted<T>],
+    cum_weights: &[u64],
+    mode: SelectionMode,
+) -> Option<&'a T> {
     if items.is_empty() {
         return None;
     }
@@ -262,7 +297,15 @@ pub fn pick_with_mode<T>(seed: u64, items: &[Weighted<T>], mode: SelectionMode) 
         return Some(&items[0].value);
     }
     match mode {
-        SelectionMode::WeightedDeterministic => pick_weighted(seed, items),
+        SelectionMode::WeightedDeterministic => {
+            let total = cum_weights.last().copied().unwrap_or(0);
+            if total == 0 {
+                return Some(&items[0].value);
+            }
+            let r = hash_seed(seed) % total;
+            let idx = cum_weights.partition_point(|&acc| acc <= r);
+            items.get(idx).or_else(|| items.last()).map(|i| &i.value)
+        }
         SelectionMode::UniformRandom => {
             let idx = rand::rng().random_range(0..items.len());
             items.get(idx).map(|item| &item.value)
@@ -272,22 +315,13 @@ pub fn pick_with_mode<T>(seed: u64, items: &[Weighted<T>], mode: SelectionMode) 
             items.get(idx).map(|item| &item.value)
         }
         SelectionMode::WeightedRandom => {
-            let total: u64 = items
-                .iter()
-                .map(|i| i.weight.max(1))
-                .fold(0_u64, u64::saturating_add);
+            let total = cum_weights.last().copied().unwrap_or(0);
             if total == 0 {
                 return Some(&items[0].value);
             }
             let r = rand::rng().random_range(0..total);
-            let mut acc = 0_u64;
-            for item in items {
-                acc = acc.saturating_add(item.weight.max(1));
-                if r < acc {
-                    return Some(&item.value);
-                }
-            }
-            items.last().map(|item| &item.value)
+            let idx = cum_weights.partition_point(|&acc| acc <= r);
+            items.get(idx).or_else(|| items.last()).map(|i| &i.value)
         }
     }
 }
@@ -320,6 +354,13 @@ pub(crate) enum PreparedMazbriMode {
     },
 }
 
+#[derive(Debug, Clone, Default)]
+pub(crate) enum CachedGatewayBody {
+    #[default]
+    Dynamic,
+    Static(Option<Value>),
+}
+
 pub(crate) struct PreparedRequest {
     pub(crate) product_id_template: String,
     pub(crate) method: Method,
@@ -335,6 +376,55 @@ pub(crate) struct PreparedRequest {
     pub(crate) captures: Vec<CaptureSpec>,
     pub(crate) custom_client: Option<Client>,
     pub(crate) mazbri_mode: Option<PreparedMazbriMode>,
+    pub(crate) static_gateway_body: CachedGatewayBody,
+    pub(crate) static_gateway_plaintext: Option<Vec<u8>>,
+}
+
+impl PreparedRequest {
+    /// Pre-render static variables and cache parsed JSON `Value` / serialized
+    /// `GatewayRequest` bytes when runtime placeholders (`seq`, `$timestamp*`,
+    /// `$random*`, `$choice`, `captures.*`) are absent.
+    pub(crate) fn init_mazbri_cache(&mut self) {
+        let ct = self
+            .body
+            .content_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"));
+        let body_has_rt = match ct {
+            Some("application/x-www-form-urlencoded") => {
+                let active_form = active_kv_pairs(&self.body.form);
+                if active_form.is_empty() {
+                    self.body.body.as_deref().is_some_and(has_runtime_tokens)
+                } else {
+                    active_form
+                        .iter()
+                        .any(|(k, v)| has_runtime_tokens(k) || has_runtime_tokens(v))
+                }
+            }
+            _ => self.body.body.as_deref().is_some_and(has_runtime_tokens),
+        };
+        let empty_rt = RuntimeVars::empty(0);
+        if !body_has_rt {
+            self.static_gateway_body = CachedGatewayBody::Static(
+                crate::engine::mazbri::render_gateway_body(&self.body, &self.variables, &empty_rt),
+            );
+        }
+        let rest_has_rt = has_runtime_tokens(&self.product_id_template)
+            || has_runtime_tokens(&self.endpoint_template)
+            || self
+                .params
+                .iter()
+                .any(|(k, v)| has_runtime_tokens(k) || has_runtime_tokens(v))
+            || self
+                .headers
+                .iter()
+                .any(|(k, v)| has_runtime_tokens(k) || has_runtime_tokens(v));
+        if !body_has_rt && !rest_has_rt {
+            let gw_req = crate::engine::mazbri::build_gateway_request(self, &empty_rt);
+            self.static_gateway_plaintext = serde_json::to_vec(&gw_req).ok();
+        }
+    }
 }
 
 /// Rendered HTTP wire components shared between load-test execution and Probe (`Send`).
@@ -451,7 +541,7 @@ fn prepare_request(
         other => bail!("unsupported request protocol {other:?}"),
     };
 
-    Ok(PreparedRequest {
+    let mut prepared = PreparedRequest {
         product_id_template: req.mazbri.product_id.clone(),
         method,
         endpoint_template: req.endpoint.clone(),
@@ -466,7 +556,13 @@ fn prepare_request(
         captures: req.captures.clone(),
         custom_client,
         mazbri_mode,
-    })
+        static_gateway_body: CachedGatewayBody::Dynamic,
+        static_gateway_plaintext: None,
+    };
+    if prepared.mazbri_mode.is_some() {
+        prepared.init_mazbri_cache();
+    }
+    Ok(prepared)
 }
 
 fn prepare_mazbri_mode(
@@ -815,7 +911,11 @@ impl HttpExecutor {
         };
 
         let client = req.custom_client.as_ref().unwrap_or(&self.client);
-        let runtime = RuntimeVars::for_index(ctx.index).with_captures(self.latest_captures());
+        let runtime = if req.mazbri_mode.is_some() && req.static_gateway_plaintext.is_some() {
+            RuntimeVars::empty(ctx.index)
+        } else {
+            RuntimeVars::for_index(ctx.index).with_captures(self.latest_captures())
+        };
         let mut outcome = if let Some(mazbri_mode) = req.mazbri_mode.as_ref() {
             match self.resolve_mazbri_tenant(started, ctx, mazbri_mode, &ids) {
                 Ok((name, tenant)) => {

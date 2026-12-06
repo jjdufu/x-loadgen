@@ -43,9 +43,14 @@ struct WindowLoop<'a> {
     snapshot: &'a RunSnapshot,
     plan: &'a Arc<ExecutePlan>,
     task: &'a RunningTask,
+    writer: &'a Arc<Mutex<Option<DetailWriter>>>,
     executor: Arc<dyn crate::engine::RequestExecutor>,
     sink: Arc<dyn crate::engine::SampleSink>,
 }
+
+/// Persist `timeseries_json` to SQLite every N 1-second checkpoint ticks
+/// (plus at window boundaries and run exit).
+const TIMESERIES_CHECKPOINT_TICKS: u64 = 15;
 
 /// Kind of stop requested against a running task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -614,7 +619,9 @@ impl Supervisor {
                     .await;
             }
             let error = result.err().map(|err| err.to_string());
-            supervisor.finish_run(&run_id, &status, error.as_deref());
+            supervisor
+                .finish_run(&run_id, &status, error.as_deref())
+                .await;
         });
     }
 
@@ -726,7 +733,7 @@ impl Supervisor {
     ) -> Result<(), StoreError> {
         match self.drive_inner(&run_id, &snapshot, resume_end_ms).await {
             Ok(status) => {
-                self.finish_run(&run_id, &status, None);
+                self.finish_run(&run_id, &status, None).await;
                 Ok(())
             }
             Err(err) => {
@@ -736,7 +743,8 @@ impl Supervisor {
                 } else {
                     STATUS_FAILED
                 };
-                self.finish_run(&run_id, status, Some(&err.to_string()));
+                self.finish_run(&run_id, status, Some(&err.to_string()))
+                    .await;
                 Err(err)
             }
         }
@@ -759,8 +767,18 @@ impl Supervisor {
         );
         let (resume_plan, partial_samples) =
             self.prepare_single_resume(run_id, &metrics, resume_end_ms)?;
-        let writer = DetailWriter::start(&self.paths, run_id, 0, WriterConfig::default())
-            .map_err(|err| StoreError::Other(err.context("start detail writer")))?;
+        let writer = DetailWriter::start(
+            &self.paths,
+            run_id,
+            0,
+            WriterConfig {
+                detail_retain_days: snapshot.template.detail_retain_days,
+                detail_retain_rows: snapshot.template.detail_retain_rows,
+                worker_count: 1,
+                ..WriterConfig::default()
+            },
+        )
+        .map_err(|err| StoreError::Other(err.context("start detail writer")))?;
         let raw_sink: Arc<dyn crate::engine::SampleSink> = Arc::new(writer.handle());
         let sink: Arc<dyn crate::engine::SampleSink> = if let Some(rate) =
             snapshot.template.detail_sample_rate
@@ -823,18 +841,30 @@ impl Supervisor {
         let run_id_cp = run_id.to_string();
         let db_cp = Arc::clone(&self.db);
         let cp_handle = tokio::spawn(async move {
+            let mut tick: u64 = 0;
             loop {
                 tokio::select! {
                     () = checkpoint_cancel.cancelled() => break,
                     () = tokio::time::sleep(Duration::from_secs(1)) => {}
                 }
-                publish_checkpoint(
-                    &writer_for_cp,
-                    &checkpoint_metrics,
-                    checkpoint_task.window_index(),
-                    &db_cp,
-                    &run_id_cp,
-                );
+                let include_timeseries = tick.is_multiple_of(TIMESERIES_CHECKPOINT_TICKS);
+                tick = tick.saturating_add(1);
+                let writer = Arc::clone(&writer_for_cp);
+                let metrics = Arc::clone(&checkpoint_metrics);
+                let window_index = checkpoint_task.window_index();
+                let db = Arc::clone(&db_cp);
+                let run_id = run_id_cp.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    publish_checkpoint(
+                        &writer,
+                        &metrics,
+                        window_index,
+                        &db,
+                        &run_id,
+                        include_timeseries,
+                    );
+                })
+                .await;
                 if checkpoint_cancel.is_cancelled() {
                     break;
                 }
@@ -849,6 +879,7 @@ impl Supervisor {
                     snapshot,
                     plan: &plan,
                     task: &task,
+                    writer: &writer,
                     executor,
                     sink,
                 },
@@ -860,7 +891,24 @@ impl Supervisor {
         cancel.cancel();
         let _ = shaper_handle.await;
         let _ = cp_handle.await;
-        publish_checkpoint(&writer, &metrics, task.window_index(), &self.db, run_id);
+        {
+            let writer_final = Arc::clone(&writer);
+            let metrics_final = Arc::clone(&metrics);
+            let window_index = task.window_index();
+            let db_final = Arc::clone(&self.db);
+            let run_id_final = run_id.to_string();
+            let _ = tokio::task::spawn_blocking(move || {
+                publish_checkpoint(
+                    &writer_final,
+                    &metrics_final,
+                    window_index,
+                    &db_final,
+                    &run_id_final,
+                    true,
+                );
+            })
+            .await;
+        }
         close_writer(&writer);
         if terminal == STATUS_FINISHED {
             let drain_cancel = CancellationToken::new();
@@ -1126,6 +1174,16 @@ impl Supervisor {
                 })),
             )?;
         }
+        {
+            let writer = Arc::clone(ctx.writer);
+            let metrics = Arc::clone(&ctx.task.metrics);
+            let db = Arc::clone(&self.db);
+            let run_id = ctx.run_id.to_string();
+            let _ = tokio::task::spawn_blocking(move || {
+                publish_checkpoint(&writer, &metrics, window_index, &db, &run_id, true);
+            })
+            .await;
+        }
         ctx.task.metrics.reset_window_histogram();
         if let Err(err) = join_res {
             warn!(run_id = ctx.run_id, error = %err, "engine window join failed");
@@ -1240,25 +1298,33 @@ impl Supervisor {
         })
     }
 
-    fn finish_run(&self, run_id: &str, status: &str, error: Option<&str>) {
+    async fn finish_run(&self, run_id: &str, status: &str, error: Option<&str>) {
         self.lock_tasks().remove(run_id);
-        let conn = self.lock_db();
-        if let Err(err) = set_status(&conn, run_id, status, error, true) {
-            error!(run_id, error = %err, "failed to persist final run status");
-        }
-        if let Err(err) = append_timeline(
-            &conn,
-            run_id,
-            "end",
-            Some(serde_json::json!({ "status": status, "error": error })),
-        ) {
-            error!(run_id, error = %err, "failed to append end timeline event");
-        }
-        info!(run_id, status, "run finished");
-        if let Ok(record) = get_run(&conn, run_id)
-            && let Err(err) = crate::db::janitor::apply_for_run(&self.paths, &record)
-        {
-            warn!(run_id, error = %err, "detail retention at end of run failed");
+        let record = {
+            let conn = self.lock_db();
+            if let Err(err) = set_status(&conn, run_id, status, error, true) {
+                error!(run_id, error = %err, "failed to persist final run status");
+            }
+            if let Err(err) = append_timeline(
+                &conn,
+                run_id,
+                "end",
+                Some(serde_json::json!({ "status": status, "error": error })),
+            ) {
+                error!(run_id, error = %err, "failed to append end timeline event");
+            }
+            info!(run_id, status, "run finished");
+            get_run(&conn, run_id).ok()
+        };
+        if let Some(record) = record {
+            let paths = self.paths.clone();
+            let run_id_owned = run_id.to_string();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Err(err) = crate::db::janitor::apply_for_run(&paths, &record) {
+                    warn!(run_id = %run_id_owned, error = %err, "detail retention at end of run failed");
+                }
+            })
+            .await;
         }
     }
 }
@@ -1338,17 +1404,13 @@ pub fn build_plan_from_snapshot(snapshot: &RunSnapshot) -> ExecutePlan {
             },
         })
         .collect();
-    ExecutePlan {
+    ExecutePlan::new(
         products,
         tenants,
-        expected_reasons: snapshot.template.expected_reasons.clone(),
-        request_selection: SelectionMode::from_opt_str(
-            snapshot.template.request_selection.as_deref(),
-        ),
-        tenant_selection: SelectionMode::from_opt_str(
-            snapshot.template.tenant_selection.as_deref(),
-        ),
-    }
+        snapshot.template.expected_reasons.clone(),
+        SelectionMode::from_opt_str(snapshot.template.request_selection.as_deref()),
+        SelectionMode::from_opt_str(snapshot.template.tenant_selection.as_deref()),
+    )
 }
 
 fn draw_value(
@@ -1539,11 +1601,16 @@ fn publish_checkpoint(
     window_index: i64,
     db: &Mutex<Connection>,
     run_id: &str,
+    include_timeseries: bool,
 ) {
     let blob = metrics.histogram_blob().ok();
     let counters = metrics.counters();
     let counters_json = serde_json::to_string(&counters).unwrap_or_else(|_| "{}".into());
-    let timeseries_json = serde_json::to_string(&metrics.timeseries_slots()).ok();
+    let timeseries_json = if include_timeseries {
+        serde_json::to_string(&metrics.timeseries_slots()).ok()
+    } else {
+        None
+    };
     if let Some(writer) = writer
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1556,8 +1623,8 @@ fn publish_checkpoint(
             timeseries_json: timeseries_json.clone(),
         });
     }
-    let conn = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let ts = unix_now_ms();
+    let conn = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let _ = conn.execute(
         "INSERT INTO run_checkpoints (run_id, worker_index, ts, window_index, counters_json, histogram_blob, timeseries_json)
          VALUES (?1, 0, ?2, ?3, ?4, ?5, ?6)

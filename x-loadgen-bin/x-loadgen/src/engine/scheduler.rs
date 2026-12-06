@@ -96,6 +96,8 @@ pub async fn run_window(
     let mut tasks: JoinSet<()> = JoinSet::new();
 
     loop {
+        while tasks.try_join_next().is_some() {}
+
         if cancel.is_cancelled() {
             break;
         }
@@ -224,6 +226,8 @@ pub async fn run_window(
                 }
             }
         });
+        #[cfg(test)]
+        metrics.observe_task_set_len(tasks.len());
     }
 
     while tasks.join_next().await.is_some() {}

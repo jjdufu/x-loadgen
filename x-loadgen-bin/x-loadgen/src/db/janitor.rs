@@ -45,6 +45,9 @@ pub fn sweep(paths: &DataPaths) -> Result<()> {
         .collect();
     crate::log::sweep_logs(paths, log_settings.retain_days, &active_run_ids);
     for run in runs {
+        if active_run_ids.contains(&run.id) {
+            continue;
+        }
         if let Err(err) = apply_for_run(paths, &run) {
             warn!(run_id = %run.id, error = %err, "detail retention failed");
         }
@@ -205,7 +208,7 @@ fn delete_seqs(paths: &DataPaths, run_id: &str, index: u32, seqs: &[i64]) -> Res
     for chunk in seqs.chunks(chunk_size) {
         let tx = conn.unchecked_transaction()?;
         {
-            let mut stmt = tx.prepare("DELETE FROM samples WHERE seq = ?1")?;
+            let mut stmt = tx.prepare_cached("DELETE FROM samples WHERE seq = ?1")?;
             for seq in chunk {
                 stmt.execute(params![seq])?;
             }
@@ -348,5 +351,74 @@ mod tests {
         );
         apply(&paths, run_id, Some(7), None).expect("apply");
         assert_eq!(count(&paths, run_id), 2);
+    }
+
+    #[test]
+    fn sweep_skips_running_and_stopping_runs_and_trims_terminal_runs() {
+        use crate::db::runs::{NewRun, STATUS_FINISHED, STATUS_STOPPING, insert_run, set_status};
+
+        let tmp = TempDir::new("sweep-active");
+        let paths = DataPaths::new(&tmp.path);
+        let conn = open_central(&paths).expect("central");
+        let snap = serde_json::json!({
+            "template": {
+                "detail_retain_rows": 10
+            }
+        })
+        .to_string();
+
+        let running = insert_run(
+            &conn,
+            &NewRun {
+                template_id: "adhoc",
+                target_id: "t1",
+                mode: "loop",
+                processes: 2,
+                current_qps: Some(100),
+                current_concurrency: 10,
+                snapshot_json: &snap,
+            },
+        )
+        .expect("insert running");
+        let stopping = insert_run(
+            &conn,
+            &NewRun {
+                template_id: "adhoc",
+                target_id: "t1",
+                mode: "loop",
+                processes: 2,
+                current_qps: Some(100),
+                current_concurrency: 10,
+                snapshot_json: &snap,
+            },
+        )
+        .expect("insert stopping");
+        set_status(&conn, &stopping.id, STATUS_STOPPING, None, false).expect("set stopping");
+
+        let finished = insert_run(
+            &conn,
+            &NewRun {
+                template_id: "adhoc",
+                target_id: "t1",
+                mode: "once",
+                processes: 2,
+                current_qps: Some(100),
+                current_concurrency: 10,
+                snapshot_json: &snap,
+            },
+        )
+        .expect("insert finished");
+        set_status(&conn, &finished.id, STATUS_FINISHED, None, true).expect("set finished");
+        drop(conn);
+
+        for run_id in [&running.id, &stopping.id, &finished.id] {
+            seed(&paths, run_id, 0, (1..=15).map(|i| (i, i * 10)));
+            seed(&paths, run_id, 1, (1..=15).map(|i| (i, 200 + i * 10)));
+        }
+
+        sweep(&paths).expect("sweep");
+        assert_eq!(count(&paths, &running.id), 30);
+        assert_eq!(count(&paths, &stopping.id), 30);
+        assert_eq!(count(&paths, &finished.id), 10);
     }
 }

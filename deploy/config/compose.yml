@@ -28,6 +28,8 @@ services:
       TZ: ${TZ:-Asia/Shanghai}
       # 任意 uid 运行时镜像内无对应账户，HOME 指向数据目录
       HOME: /data
+      MIMALLOC_PURGE_DELAY: "${MIMALLOC_PURGE_DELAY:-1000}"
+      MIMALLOC_PURGE_DECOMMITS: "1"
       X_LOADGEN_LISTEN: 0.0.0.0:8757
       X_LOADGEN_DATA_DIR: /data
       X_LOADGEN_NO_AUTH: ${X_LOADGEN_NO_AUTH:-0}

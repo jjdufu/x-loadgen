@@ -33,6 +33,16 @@ impl RuntimeVars {
         }
     }
 
+    /// Lightweight tokens when the request template contains no runtime placeholders.
+    #[must_use]
+    pub fn empty(seq: u64) -> Self {
+        Self {
+            seq,
+            uuid: String::new(),
+            captures: Arc::default(),
+        }
+    }
+
     /// Same tokens with `captures` readable as `{{captures.<name>}}`.
     #[must_use]
     pub fn with_captures(mut self, captures: Arc<Captures>) -> Self {
@@ -109,6 +119,33 @@ pub fn unresolved_tokens(
         }
     }
     missing
+}
+
+/// Whether `template` references any per-request runtime token (`seq`,
+/// `$timestamp*`, `$random*`, `$choice`, or `captures.*`).
+#[must_use]
+pub fn has_runtime_tokens(template: &str) -> bool {
+    if !template.contains("<<") && !template.contains("{{") {
+        return false;
+    }
+    scan_tokens(template).iter().any(|t| is_runtime_token(t))
+}
+
+fn is_runtime_token(name: &str) -> bool {
+    if parse_func_call(name).is_some() {
+        return true;
+    }
+    matches!(
+        name,
+        "seq"
+            | "$seq"
+            | "$timestamp"
+            | "$timestampMs"
+            | "$isoTimestamp"
+            | "$randomUUID"
+            | "$guid"
+            | "$randomInt"
+    ) || name.starts_with(CAPTURE_VAR_PREFIX)
 }
 
 fn scan_tokens(template: &str) -> Vec<String> {
@@ -366,5 +403,20 @@ mod tests {
             "{{$randomHex(999)}}"
         );
         assert_eq!(render_str("{{$choice()}}", &vars, &rt), "{{$choice()}}");
+    }
+
+    #[test]
+    fn classifies_static_vs_runtime_tokens() {
+        use super::has_runtime_tokens;
+        assert!(!has_runtime_tokens(r#"{"code":"A01"}"#));
+        assert!(!has_runtime_tokens(
+            r#"{"tenant":"<<tenant_code>>","v":"{{api_ver}}"}"#
+        ));
+        assert!(has_runtime_tokens(r#"{"seq":"{{seq}}"}"#));
+        assert!(has_runtime_tokens(r#"{"id":"<<$randomUUID>>"}"#));
+        assert!(has_runtime_tokens(r#"{"n":"{{$randomInt(1,9)}}"}"#));
+        assert!(has_runtime_tokens(r#"{"c":"{{$choice(a|b)}}"}"#));
+        assert!(has_runtime_tokens(r#"{"t":"{{$timestampMs}}"}"#));
+        assert!(has_runtime_tokens(r#"{"p":"{{captures.token}}"}"#));
     }
 }

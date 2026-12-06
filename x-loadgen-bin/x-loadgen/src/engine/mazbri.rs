@@ -22,12 +22,12 @@ use x_loadgen_sdk::{
 };
 
 use crate::capture::Captures;
-use crate::db::workspace::TenantSpec;
+use crate::db::workspace::{RequestBodySpec, TenantSpec};
 use crate::engine::metrics::unix_now_ms;
 use crate::engine::token::{CachedToken, RefreshFn, TokenBroker, TokenError, box_refresh};
 use crate::engine::transport::{
-    ExecOutcome, PreparedRequest, RequestIds, active_kv_pairs, apply_judge, elapsed_us,
-    failed_outcome, failure_body_text, join_url, response_request_id, urlencoding_lite,
+    CachedGatewayBody, ExecOutcome, PreparedRequest, RequestIds, active_kv_pairs, apply_judge,
+    elapsed_us, failed_outcome, failure_body_text, join_url, response_request_id, urlencoding_lite,
 };
 use crate::expect::judge;
 use crate::vars::{RuntimeVars, render_str};
@@ -263,12 +263,18 @@ impl MazbriTenant {
         ids: &RequestIds,
         runtime: &RuntimeVars,
     ) -> Result<(reqwest::RequestBuilder, i64), (&'static str, String)> {
-        let gw_req = build_gateway_request(req, runtime);
-        let plaintext = serde_json::to_vec(&gw_req)
-            .map_err(|error| ("config", format!("gateway request: {error}")))?;
+        let dynamic_plaintext;
+        let plaintext: &[u8] = if let Some(cached) = req.static_gateway_plaintext.as_deref() {
+            cached
+        } else {
+            let gw_req = build_gateway_request(req, runtime);
+            dynamic_plaintext = serde_json::to_vec(&gw_req)
+                .map_err(|error| ("config", format!("gateway request: {error}")))?;
+            &dynamic_plaintext
+        };
         let encoded = self
             .session
-            .encode_request(&plaintext, unix_now_secs())
+            .encode_request(plaintext, unix_now_secs())
             .map_err(|error| ("crypto", format!("seal request: {error}")))?;
         let body_len = i64::try_from(encoded.body.len()).unwrap_or(i64::MAX);
         let mut request = client
@@ -305,51 +311,9 @@ pub(crate) fn build_gateway_request(
         })
     };
 
-    let ct = req
-        .body
-        .content_type
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"));
-
-    let body = match ct {
-        Some("application/x-www-form-urlencoded") => {
-            let active_form = active_kv_pairs(&req.body.form);
-            if active_form.is_empty() {
-                req.body
-                    .body
-                    .as_deref()
-                    .map(|raw| Value::String(render_str(raw, &req.variables, runtime)))
-            } else {
-                let encoded = active_form
-                    .iter()
-                    .map(|(k, v)| {
-                        format!(
-                            "{}={}",
-                            urlencoding_lite(&render_str(k, &req.variables, runtime)),
-                            urlencoding_lite(&render_str(v, &req.variables, runtime))
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("&");
-                Some(Value::String(encoded))
-            }
-        }
-        Some("application/json") | None => {
-            req.body
-                .body
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .map(|text| {
-                    let rendered = render_str(text, &req.variables, runtime);
-                    serde_json::from_str(&rendered).unwrap_or(Value::String(rendered))
-                })
-        }
-        Some(_) => req
-            .body
-            .body
-            .as_deref()
-            .map(|text| Value::String(render_str(text, &req.variables, runtime))),
+    let body = match &req.static_gateway_body {
+        CachedGatewayBody::Static(cached) => cached.clone(),
+        CachedGatewayBody::Dynamic => render_gateway_body(&req.body, &req.variables, runtime),
     };
 
     let raw_ep = render_str(&req.endpoint_template, &req.variables, runtime);
@@ -367,6 +331,57 @@ pub(crate) fn build_gateway_request(
         query: render_map(&req.params),
         headers: render_map(&req.headers),
         body,
+    }
+}
+
+pub(crate) fn render_gateway_body(
+    body_spec: &RequestBodySpec,
+    variables: &BTreeMap<String, String>,
+    runtime: &RuntimeVars,
+) -> Option<Value> {
+    let ct = body_spec
+        .content_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"));
+
+    match ct {
+        Some("application/x-www-form-urlencoded") => {
+            let active_form = active_kv_pairs(&body_spec.form);
+            if active_form.is_empty() {
+                body_spec
+                    .body
+                    .as_deref()
+                    .map(|raw| Value::String(render_str(raw, variables, runtime)))
+            } else {
+                let encoded = active_form
+                    .iter()
+                    .map(|(k, v)| {
+                        format!(
+                            "{}={}",
+                            urlencoding_lite(&render_str(k, variables, runtime)),
+                            urlencoding_lite(&render_str(v, variables, runtime))
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("&");
+                Some(Value::String(encoded))
+            }
+        }
+        Some("application/json") | None => {
+            body_spec
+                .body
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(|text| {
+                    let rendered = render_str(text, variables, runtime);
+                    serde_json::from_str(&rendered).unwrap_or(Value::String(rendered))
+                })
+        }
+        Some(_) => body_spec
+            .body
+            .as_deref()
+            .map(|text| Value::String(render_str(text, variables, runtime))),
     }
 }
 

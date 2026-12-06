@@ -353,8 +353,8 @@ async fn crypto_and_business_failures_are_recorded_as_failed_samples() {
             target.requests[0].assertions.checks = serde_json::from_value(checks).unwrap();
         }
         let executor = HttpExecutor::from_snapshot(&target, &template).expect("executor");
-        let plan = ExecutePlan {
-            products: vec![Weighted {
+        let plan = ExecutePlan::new(
+            vec![Weighted {
                 weight: 1,
                 value: ProductChoice {
                     request_key: "req-1".into(),
@@ -362,14 +362,14 @@ async fn crypto_and_business_failures_are_recorded_as_failed_samples() {
                     product_name: Some("echo".into()),
                 },
             }],
-            tenants: vec![Weighted {
+            vec![Weighted {
                 weight: 1,
                 value: TenantChoice { name: "t".into() },
             }],
-            expected_reasons: vec!["ok".into()],
-            request_selection: crate::engine::SelectionMode::WeightedDeterministic,
-            tenant_selection: crate::engine::SelectionMode::WeightedDeterministic,
-        };
+            vec!["ok".into()],
+            crate::engine::SelectionMode::WeightedDeterministic,
+            crate::engine::SelectionMode::WeightedDeterministic,
+        );
         for index in 0..REQUESTS {
             let executed = execute_one(&plan, &executor, index).await;
             assert_eq!(executed.class, OutcomeClass::Failure, "{label}");

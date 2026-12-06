@@ -102,8 +102,8 @@ pub struct RingSlot {
     pub latency_max_us: u64,
     #[serde(default)]
     pub in_flight_max: u64,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub latency_buckets: Vec<u64>,
+    #[serde(default, skip_serializing_if = "latency_buckets_all_zero")]
+    pub latency_buckets: [u64; RING_BUCKET_COUNT],
     /// When true, this second fell in the warmup period.
     #[serde(default)]
     pub warmup: bool,
@@ -133,7 +133,7 @@ impl RingSlot {
         clippy::cast_sign_loss
     )]
     pub fn approx_quantile_us(&self, q: f64) -> Option<u64> {
-        if self.latency_count == 0 || self.latency_buckets.len() != RING_BUCKET_COUNT {
+        if self.latency_count == 0 || latency_buckets_all_zero(&self.latency_buckets) {
             return None;
         }
         let target = ((self.latency_count as f64) * q.clamp(0.0, 1.0))
@@ -176,6 +176,10 @@ fn bucket_index_for_us(us: u64) -> usize {
         .unwrap_or(RING_BUCKET_BOUNDS_US.len())
 }
 
+fn latency_buckets_all_zero(buckets: &[u64; RING_BUCKET_COUNT]) -> bool {
+    buckets.iter().all(|&count| count == 0)
+}
+
 /// Per-task live metrics. The histogram and ring have a fixed size.
 pub struct Metrics {
     samples: AtomicU64,
@@ -187,6 +191,8 @@ pub struct Metrics {
     missed_sends: AtomicU64,
     in_flight: AtomicU64,
     peak_in_flight: AtomicU64,
+    #[cfg(test)]
+    peak_task_set_len: std::sync::atomic::AtomicUsize,
     /// Current window only; reset at each window boundary.
     histogram: Mutex<Histogram<u64>>,
     /// Entire run; never reset except when restoring a checkpoint on resume.
@@ -233,6 +239,8 @@ impl Metrics {
             missed_sends: AtomicU64::new(0),
             in_flight: AtomicU64::new(0),
             peak_in_flight: AtomicU64::new(0),
+            #[cfg(test)]
+            peak_task_set_len: std::sync::atomic::AtomicUsize::new(0),
             histogram: Mutex::new(histogram),
             total: Mutex::new(total),
             ring: Mutex::new(vec![RingSlot::default(); RING_CAPACITY]),
@@ -344,6 +352,17 @@ impl Metrics {
         self.in_flight.fetch_sub(1, Ordering::Relaxed);
     }
 
+    #[cfg(test)]
+    pub(crate) fn observe_task_set_len(&self, len: usize) {
+        self.peak_task_set_len.fetch_max(len, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn peak_task_set_len(&self) -> usize {
+        self.peak_task_set_len.load(Ordering::Relaxed)
+    }
+
     /// Snapshot of the atomic counters.
     #[must_use]
     pub fn counters(&self) -> CounterSnapshot {
@@ -425,7 +444,8 @@ impl Metrics {
         let hist = self
             .total
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let mut out = Vec::new();
         V2Serializer::new()
             .serialize(&hist, &mut out)
@@ -442,7 +462,8 @@ impl Metrics {
         let hist = self
             .histogram
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let mut out = Vec::new();
         V2Serializer::new()
             .serialize(&hist, &mut out)
@@ -587,9 +608,6 @@ impl Metrics {
                     slot.latency_min_us.min(us)
                 };
                 slot.latency_max_us = slot.latency_max_us.max(us);
-                if slot.latency_buckets.len() != RING_BUCKET_COUNT {
-                    slot.latency_buckets = vec![0; RING_BUCKET_COUNT];
-                }
                 let bidx = bucket_index_for_us(us);
                 slot.latency_buckets[bidx] = slot.latency_buckets[bidx].saturating_add(1);
             }
@@ -686,17 +704,12 @@ fn merge_ring_slot_into(target: &mut RingSlot, incoming: &RingSlot) {
     }
     target.latency_max_us = target.latency_max_us.max(incoming.latency_max_us);
     target.in_flight_max = target.in_flight_max.saturating_add(incoming.in_flight_max);
-    if incoming.latency_buckets.len() == RING_BUCKET_COUNT {
-        if target.latency_buckets.len() != RING_BUCKET_COUNT {
-            target.latency_buckets = vec![0; RING_BUCKET_COUNT];
-        }
-        for (dst, &src) in target
-            .latency_buckets
-            .iter_mut()
-            .zip(incoming.latency_buckets.iter())
-        {
-            *dst = dst.saturating_add(src);
-        }
+    for (dst, &src) in target
+        .latency_buckets
+        .iter_mut()
+        .zip(incoming.latency_buckets.iter())
+    {
+        *dst = dst.saturating_add(src);
     }
     target.warmup |= incoming.warmup;
     if let Some(q) = incoming.target_qps {

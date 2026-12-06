@@ -26,6 +26,18 @@ pub const DEFAULT_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
 /// How often a checkpoint row is written.
 pub const DEFAULT_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Maximum rows deleted in a single write-thread retention step.
+const TRIM_BATCH_ROWS: i64 = 1_000;
+
+/// Surplus rows above the shard quota that triggers an immediate trim step.
+const TRIM_SURPLUS_TRIGGER: u64 = 500;
+
+/// Minimum interval between idle surplus row trims when surplus is small.
+const ROW_TRIM_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Interval between expired-age retention checks when no backlog remains.
+const AGE_TRIM_INTERVAL: Duration = Duration::from_secs(10);
+
 /// How the `traceparent` returned by the target compares with the one sent.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -120,6 +132,12 @@ pub struct WriterConfig {
     pub flush_interval: Duration,
     /// Write `worker_checkpoints` at least this often, and once more on close.
     pub checkpoint_interval: Duration,
+    /// Optional age retention in days applied incrementally by the write thread.
+    pub detail_retain_days: Option<i64>,
+    /// Optional run-wide row retention cap (sharded by `worker_count` on the write thread).
+    pub detail_retain_rows: Option<i64>,
+    /// Total worker count used to compute per-worker row retention quota.
+    pub worker_count: u32,
     /// When true, every `COMMIT` is failed so the drain path can dump `pending-*.bin`.
     /// Used by tests; production always leaves this false.
     pub fail_commits: bool,
@@ -132,6 +150,9 @@ impl Default for WriterConfig {
             batch_size: DEFAULT_BATCH_SIZE,
             flush_interval: DEFAULT_FLUSH_INTERVAL,
             checkpoint_interval: DEFAULT_CHECKPOINT_INTERVAL,
+            detail_retain_days: None,
+            detail_retain_rows: None,
+            worker_count: 1,
             fail_commits: false,
         }
     }
@@ -220,6 +241,11 @@ impl DetailWriter {
             .spawn(move || {
                 let conn = match open_worker_connection(&thread_paths, &thread_run, worker_index) {
                     Ok(conn) => {
+                        let _ = conn.execute(
+                            "DELETE FROM worker_checkpoints
+                             WHERE ts < (SELECT MAX(ts) FROM worker_checkpoints)",
+                            [],
+                        );
                         let _ = ready_tx.send(Ok(()));
                         conn
                     }
@@ -228,12 +254,21 @@ impl DetailWriter {
                         return Err(err);
                     }
                 };
+                let live_rows = count_samples(&conn);
+                let shard_retain_rows = config.detail_retain_rows.filter(|&n| n > 0).map(|n| {
+                    let wc = u64::from(config.worker_count.max(1));
+                    u64::try_from(n).unwrap_or(1).div_ceil(wc)
+                });
+                let retain_days = config.detail_retain_days.filter(|&d| d > 0);
                 let state = LoopState {
                     conn,
                     paths: thread_paths,
                     run_id: thread_run,
                     worker_index,
                     config,
+                    shard_retain_rows,
+                    retain_days,
+                    live_rows,
                     dropped: thread_dropped,
                     written: thread_written,
                     checkpoint: thread_checkpoint,
@@ -352,6 +387,9 @@ struct LoopState {
     run_id: String,
     worker_index: u32,
     config: WriterConfig,
+    shard_retain_rows: Option<u64>,
+    retain_days: Option<i64>,
+    live_rows: u64,
     dropped: Arc<AtomicU64>,
     written: Arc<AtomicU64>,
     checkpoint: Arc<Mutex<Option<CheckpointUpdate>>>,
@@ -362,6 +400,9 @@ impl LoopState {
     fn run(mut self, rx: &mpsc::Receiver<Sample>) -> Result<()> {
         let mut batch: Vec<Sample> = Vec::new();
         let mut last_checkpoint = Instant::now();
+        let mut last_row_trim = Instant::now();
+        let mut last_age_trim: Option<Instant> = None;
+        let mut more_expired = false;
         let mut disconnected = false;
         let mut result: Result<()> = Ok(());
 
@@ -406,6 +447,9 @@ impl LoopState {
                 }
                 batch.clear();
             }
+            if !disconnected {
+                self.trim_step(&mut last_row_trim, &mut last_age_trim, &mut more_expired);
+            }
             if last_checkpoint.elapsed() >= self.config.checkpoint_interval || disconnected {
                 if let Err(err) = self.write_checkpoint() {
                     if disconnected {
@@ -427,6 +471,7 @@ impl LoopState {
             result = self.commit_batch(&mut batch);
         }
         if result.is_ok() {
+            self.trim_step_on_close();
             result = self.write_checkpoint();
         }
 
@@ -464,6 +509,7 @@ impl LoopState {
     }
 
     fn commit_batch_once(&mut self, batch: &mut Vec<Sample>) -> Result<()> {
+        let before_changes = self.conn.total_changes();
         let tx = self
             .conn
             .transaction()
@@ -475,10 +521,100 @@ impl LoopState {
             bail!("forced commit failure for test");
         }
         tx.commit().context("commit sample batch")?;
+        let inserted = self.conn.total_changes().saturating_sub(before_changes);
+        self.live_rows = self.live_rows.saturating_add(inserted);
         let added = u64::try_from(batch.len()).unwrap_or(u64::MAX);
         self.written.fetch_add(added, Ordering::Relaxed);
         batch.clear();
         Ok(())
+    }
+
+    fn trim_step(
+        &mut self,
+        last_row_trim: &mut Instant,
+        last_age_trim: &mut Option<Instant>,
+        more_expired: &mut bool,
+    ) {
+        if let Some(days) = self.retain_days
+            && (*more_expired || last_age_trim.is_none_or(|t| t.elapsed() >= AGE_TRIM_INTERVAL))
+        {
+            match self.delete_expired_batch(days) {
+                Ok(deleted) => {
+                    *more_expired = i64::try_from(deleted).unwrap_or(0) >= TRIM_BATCH_ROWS;
+                    *last_age_trim = Some(Instant::now());
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        run_id = %self.run_id,
+                        worker = self.worker_index,
+                        error = %err,
+                        "incremental age retention failed"
+                    );
+                    *more_expired = false;
+                    *last_age_trim = Some(Instant::now());
+                }
+            }
+        }
+        if let Some(quota) = self.shard_retain_rows
+            && self.live_rows > quota
+            && (self.live_rows.saturating_sub(quota) >= TRIM_SURPLUS_TRIGGER
+                || last_row_trim.elapsed() >= ROW_TRIM_INTERVAL)
+        {
+            if let Err(err) = self.delete_surplus_batch(quota) {
+                tracing::warn!(
+                    run_id = %self.run_id,
+                    worker = self.worker_index,
+                    error = %err,
+                    "incremental row retention failed"
+                );
+            }
+            *last_row_trim = Instant::now();
+        }
+    }
+
+    fn trim_step_on_close(&mut self) {
+        if let Some(days) = self.retain_days {
+            let _ = self.delete_expired_batch(days);
+        }
+        if let Some(quota) = self.shard_retain_rows
+            && self.live_rows > quota
+        {
+            let _ = self.delete_surplus_batch(quota);
+        }
+    }
+
+    fn delete_expired_batch(&mut self, days: i64) -> Result<usize> {
+        let now = i64::try_from(unix_now_ms()?).unwrap_or(i64::MAX);
+        let cutoff = now.saturating_sub(days.saturating_mul(86_400_000));
+        let mut stmt = self.conn.prepare_cached(
+            "DELETE FROM samples WHERE seq IN (
+                SELECT seq FROM samples WHERE end_unix_ms < ?1 LIMIT ?2
+             )",
+        )?;
+        let deleted = stmt.execute(rusqlite::params![cutoff, TRIM_BATCH_ROWS])?;
+        self.live_rows = self
+            .live_rows
+            .saturating_sub(u64::try_from(deleted).unwrap_or(0));
+        Ok(deleted)
+    }
+
+    fn delete_surplus_batch(&mut self, quota: u64) -> Result<usize> {
+        let offset = i64::try_from(quota).unwrap_or(i64::MAX);
+        let mut stmt = self.conn.prepare_cached(
+            "DELETE FROM samples WHERE seq IN (
+                SELECT seq FROM samples
+                ORDER BY end_unix_ms DESC, seq DESC
+                LIMIT ?1 OFFSET ?2
+             )",
+        )?;
+        let deleted = stmt.execute(rusqlite::params![TRIM_BATCH_ROWS, offset])?;
+        let del_u64 = u64::try_from(deleted).unwrap_or(0);
+        if del_u64 == 0 {
+            self.live_rows = count_samples(&self.conn);
+        } else {
+            self.live_rows = self.live_rows.saturating_sub(del_u64);
+        }
+        Ok(deleted)
     }
 
     fn write_checkpoint(&self) -> Result<()> {
@@ -524,16 +660,17 @@ impl LoopState {
             };
         let ts = i64::try_from(unix_now_ms()?).unwrap_or(i64::MAX);
         let dropped = i64::try_from(self.dropped.load(Ordering::Relaxed)).unwrap_or(i64::MAX);
-        self.conn
+        let updated = self
+            .conn
             .execute(
-                "INSERT INTO worker_checkpoints (ts, window_index, counters_json, histogram_blob, timeseries_json, dropped_details)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(ts) DO UPDATE SET
-                    window_index = excluded.window_index,
-                    counters_json = excluded.counters_json,
-                    histogram_blob = excluded.histogram_blob,
-                    timeseries_json = COALESCE(excluded.timeseries_json, worker_checkpoints.timeseries_json),
-                    dropped_details = excluded.dropped_details",
+                "UPDATE worker_checkpoints SET
+                    ts = ?1,
+                    window_index = ?2,
+                    counters_json = ?3,
+                    histogram_blob = ?4,
+                    timeseries_json = COALESCE(?5, timeseries_json),
+                    dropped_details = ?6
+                 WHERE ts = (SELECT MAX(ts) FROM worker_checkpoints)",
                 rusqlite::params![
                     ts,
                     window_index,
@@ -543,13 +680,34 @@ impl LoopState {
                     dropped
                 ],
             )
-            .context("insert worker checkpoint")?;
-        let _ = self.conn.execute(
-            "DELETE FROM worker_checkpoints WHERE ts < ?1",
-            rusqlite::params![ts],
-        );
+            .context("update worker checkpoint")?;
+        if updated == 0 {
+            self.conn
+                .execute(
+                    "INSERT INTO worker_checkpoints (ts, window_index, counters_json, histogram_blob, timeseries_json, dropped_details)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    rusqlite::params![
+                        ts,
+                        window_index,
+                        counters_json,
+                        histogram_blob,
+                        timeseries_json,
+                        dropped
+                    ],
+                )
+                .context("insert worker checkpoint")?;
+        }
         Ok(())
     }
+}
+
+fn count_samples(conn: &Connection) -> u64 {
+    conn.query_row("SELECT COUNT(*) FROM samples", [], |row| {
+        row.get::<_, i64>(0)
+    })
+    .ok()
+    .and_then(|n| u64::try_from(n.max(0)).ok())
+    .unwrap_or(0)
 }
 
 fn is_transient_sqlite_error(err: &anyhow::Error) -> bool {
