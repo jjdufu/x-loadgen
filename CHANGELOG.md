@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.8.5](https://github.com/jjdufu/x-loadgen/compare/v0.8.4...v0.8.5) (2026-12-06)
+
+### Features
+
+* **log:** 支持进程日志按周期自动切分 gzip 压缩与保留天数配置，并根治报告页多桌面焦点抢夺 ([8cab705](https://github.com/jjdufu/x-loadgen/commit/8cab70527b0173426c3a42b93e2efa04158629e6))
+
+### Bug Fixes
+
+* **engine:** 根治持续压测 JoinSet 内存泄漏、SQLite 锁冲突与热路径开销 ([7f6a727](https://github.com/jjdufu/x-loadgen/commit/7f6a727c2f63a6f237c4d6008df78e8035518df1))
+* **web:** 修正设置页日志策略保存按钮的 UiButton variant 类型 ([ee2c0ad](https://github.com/jjdufu/x-loadgen/commit/ee2c0ad46b51f76e3fff9461af2c9399cd123438))
+
 ## [0.8.4](https://github.com/jjdufu/x-loadgen/compare/v0.8.3...v0.8.4) (2026-12-04)
 
 ### Features
