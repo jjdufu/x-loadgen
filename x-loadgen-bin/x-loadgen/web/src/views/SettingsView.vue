@@ -183,7 +183,7 @@
             日志策略
           </h2>
           <UiButton
-            variant="primary"
+            variant="default"
             size="sm"
             :disabled="logSaving"
             @click="saveLogPolicy"
