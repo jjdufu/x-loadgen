@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.8.6](https://github.com/jjdufu/x-loadgen/compare/v0.8.5...v0.8.6) (2026-12-07)
+
+### Performance Improvements
+
+* **report,web:** 根治长跑 loop 场景下 WebUI 报告全表扫描、锁争用与高频重绘卡顿 ([a72843a](https://github.com/jjdufu/x-loadgen/commit/a72843a565655d736b67f41cf382d882304e33ab))
+
 ## [0.8.5](https://github.com/jjdufu/x-loadgen/compare/v0.8.4...v0.8.5) (2026-12-06)
 
 ### Features
