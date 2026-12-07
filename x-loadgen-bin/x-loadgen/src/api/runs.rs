@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::error::ApiError;
-use super::report::load_verdict;
+use super::report::{load_verdict, with_readonly_central};
 use super::server::{AppState, require_ready_auth};
 use crate::db::runs::{
     ALL_STATUSES, CreateRunRequest, TrafficPatch, delete_run, list_timeline, list_windows,
@@ -145,32 +145,38 @@ pub async fn list_runs(
     require_ready_auth(&state, &headers)?;
     let Query(query) = query?;
     let statuses = parse_status_filter(query.status.as_deref())?;
-    let rows = state.supervisor.list(&statuses)?;
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        let verdict = load_verdict(&state, &row).ok();
-        let mut view = view_from_record(&row, None, None);
-        if let Some(v) = verdict {
-            view.verdict_result = match v.result {
-                VerdictResult::None => None,
-                VerdictResult::Pass => Some("pass".into()),
-                VerdictResult::Fail => Some("fail".into()),
-                VerdictResult::Pending => Some("pending".into()),
-            };
-            if let Some(a) = v.actual {
-                view.samples = Some(a.samples);
-                view.success = Some(a.success);
-                view.failure = Some(a.failure);
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                {
-                    view.p95_us = a.p95_ms.map(|ms| (ms.max(0.0) * 1000.0).round() as u64);
-                    view.p99_us = a.p99_ms.map(|ms| (ms.max(0.0) * 1000.0).round() as u64);
+    let state_bg = state.clone();
+    let out = tokio::task::spawn_blocking(move || -> Result<Vec<RunView>, ApiError> {
+        let rows = state_bg.supervisor.list(&statuses)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let verdict = load_verdict(&state_bg, &row).ok();
+            let mut view = view_from_record(&row, None, None);
+            if let Some(v) = verdict {
+                view.verdict_result = match v.result {
+                    VerdictResult::None => None,
+                    VerdictResult::Pass => Some("pass".into()),
+                    VerdictResult::Fail => Some("fail".into()),
+                    VerdictResult::Pending => Some("pending".into()),
+                };
+                if let Some(a) = v.actual {
+                    view.samples = Some(a.samples);
+                    view.success = Some(a.success);
+                    view.failure = Some(a.failure);
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    {
+                        view.p95_us = a.p95_ms.map(|ms| (ms.max(0.0) * 1000.0).round() as u64);
+                        view.p99_us = a.p99_ms.map(|ms| (ms.max(0.0) * 1000.0).round() as u64);
+                    }
+                    view.achieved_qps = a.achieved_qps;
                 }
-                view.achieved_qps = a.achieved_qps;
             }
+            out.push(view);
         }
-        out.push(view);
-    }
+        Ok(out)
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("list runs task failed: {err}")))??;
     Ok(Json(out))
 }
 
@@ -278,8 +284,13 @@ pub async fn get_verdict(
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     require_ready_auth(&state, &headers)?;
-    let record = state.supervisor.get_run(&id)?;
-    let verdict = load_verdict(&state, &record)?;
+    let state_bg = state.clone();
+    let verdict = tokio::task::spawn_blocking(move || -> Result<Verdict, ApiError> {
+        let record = state_bg.supervisor.get_run(&id)?;
+        load_verdict(&state_bg, &record)
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("verdict task failed: {err}")))??;
     let status = match verdict.result {
         VerdictResult::Pass | VerdictResult::None => StatusCode::OK,
         VerdictResult::Fail => StatusCode::UNPROCESSABLE_ENTITY,
@@ -299,9 +310,15 @@ pub async fn get_run(
     Path(id): Path<String>,
 ) -> Result<Json<RunView>, ApiError> {
     require_ready_auth(&state, &headers)?;
-    let record = state.supervisor.get_run(&id)?;
-    let snapshot = redact_snapshot(&record.snapshot_json);
-    Ok(Json(view_with_verdict(&state, &record, Some(snapshot))?))
+    let state_bg = state.clone();
+    let view = tokio::task::spawn_blocking(move || -> Result<RunView, ApiError> {
+        let record = state_bg.supervisor.get_run(&id)?;
+        let snapshot = redact_snapshot(&record.snapshot_json);
+        view_with_verdict(&state_bg, &record, Some(snapshot))
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("get run task failed: {err}")))??;
+    Ok(Json(view))
 }
 
 /// Live or last-known counters and configured traffic.
@@ -315,87 +332,93 @@ pub async fn get_stats(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     require_ready_auth(&state, &headers)?;
-    let record = state.supervisor.get_run(&id)?;
-    let processes = state.supervisor.get(&id).map_or_else(
-        || u32::try_from(record.processes.max(0)).unwrap_or(0),
-        |task| task.processes(),
-    );
-    if let Some(payload) = merged_live_stats(&state, &record, &id, processes) {
-        return Ok(Json(payload));
-    }
-    let (counters, latency_stats, in_flight, window_index, qps, concurrency) =
-        if let Some(task) = state.supervisor.get(&id) {
-            let counters = task.metrics.counters();
-            let latency_stats = task.metrics.latency_stats_us();
-            (
-                counters,
-                latency_stats,
-                counters.in_flight,
-                Some(task.window_index()),
-                i64::try_from(task.current_qps()).ok(),
-                i64::try_from(task.current_concurrency()).ok(),
-            )
-        } else {
-            (
-                crate::engine::CounterSnapshot {
-                    samples: 0,
-                    success: 0,
-                    failure: 0,
-                    expected: 0,
-                    bytes: 0,
-                    dropped_details: 0,
-                    in_flight: 0,
-                    peak_in_flight: 0,
-                    missed_sends: 0,
-                },
-                crate::engine::LatencyStats::default(),
-                0,
-                None,
-                record.current_qps,
-                record.current_concurrency,
-            )
-        };
-    let (mut samples, mut success, mut failure, mut expected, mut bytes, mut dropped) = (
-        counters.samples,
-        counters.success,
-        counters.failure,
-        counters.expected,
-        counters.bytes,
-        counters.dropped_details,
-    );
-    let mut lat = latency_stats;
-    if state.supervisor.get(&id).is_none() {
-        let ((s, ok, fail, exp, b, d), merged_lat) =
-            stopped_run_stats_fallback(&state, &id, latency_stats)?;
-        (samples, success, failure, expected, bytes, dropped) = (s, ok, fail, exp, b, d);
-        lat = merged_lat;
-    }
-    Ok(Json(json!({
-        "id": record.id,
-        "status": record.status,
-        "current_qps": qps,
-        "current_concurrency": concurrency,
-        "samples": samples,
-        "success": success,
-        "failure": failure,
-        "expected": expected,
-        "bytes": bytes,
-        "dropped_details": dropped,
-        "in_flight": in_flight,
-        "peak_in_flight": counters.peak_in_flight,
-        "missed_sends": counters.missed_sends,
-        "min_us": lat.min_us,
-        "avg_us": lat.avg_us,
-        "stdev_us": lat.stdev_us,
-        "p50_us": lat.p50_us,
-        "p75_us": lat.p75_us,
-        "p90_us": lat.p90_us,
-        "p95_us": lat.p95_us,
-        "p99_us": lat.p99_us,
-        "p999_us": lat.p999_us,
-        "max_us": lat.max_us,
-        "window_index": window_index,
-    })))
+    let state_bg = state.clone();
+    let payload = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
+        let record = state_bg.supervisor.get_run(&id)?;
+        let processes = state_bg.supervisor.get(&id).map_or_else(
+            || u32::try_from(record.processes.max(0)).unwrap_or(0),
+            |task| task.processes(),
+        );
+        if let Some(payload) = merged_live_stats(&state_bg, &record, &id, processes) {
+            return Ok(payload);
+        }
+        let (counters, latency_stats, in_flight, window_index, qps, concurrency) =
+            if let Some(task) = state_bg.supervisor.get(&id) {
+                let counters = task.metrics.counters();
+                let latency_stats = task.metrics.latency_stats_us();
+                (
+                    counters,
+                    latency_stats,
+                    counters.in_flight,
+                    Some(task.window_index()),
+                    i64::try_from(task.current_qps()).ok(),
+                    i64::try_from(task.current_concurrency()).ok(),
+                )
+            } else {
+                (
+                    crate::engine::CounterSnapshot {
+                        samples: 0,
+                        success: 0,
+                        failure: 0,
+                        expected: 0,
+                        bytes: 0,
+                        dropped_details: 0,
+                        in_flight: 0,
+                        peak_in_flight: 0,
+                        missed_sends: 0,
+                    },
+                    crate::engine::LatencyStats::default(),
+                    0,
+                    None,
+                    record.current_qps,
+                    record.current_concurrency,
+                )
+            };
+        let (mut samples, mut success, mut failure, mut expected, mut bytes, mut dropped) = (
+            counters.samples,
+            counters.success,
+            counters.failure,
+            counters.expected,
+            counters.bytes,
+            counters.dropped_details,
+        );
+        let mut lat = latency_stats;
+        if state_bg.supervisor.get(&id).is_none() {
+            let ((s, ok, fail, exp, b, d), merged_lat) =
+                stopped_run_stats_fallback(&state_bg, &id, latency_stats)?;
+            (samples, success, failure, expected, bytes, dropped) = (s, ok, fail, exp, b, d);
+            lat = merged_lat;
+        }
+        Ok(json!({
+            "id": record.id,
+            "status": record.status,
+            "current_qps": qps,
+            "current_concurrency": concurrency,
+            "samples": samples,
+            "success": success,
+            "failure": failure,
+            "expected": expected,
+            "bytes": bytes,
+            "dropped_details": dropped,
+            "in_flight": in_flight,
+            "peak_in_flight": counters.peak_in_flight,
+            "missed_sends": counters.missed_sends,
+            "min_us": lat.min_us,
+            "avg_us": lat.avg_us,
+            "stdev_us": lat.stdev_us,
+            "p50_us": lat.p50_us,
+            "p75_us": lat.p75_us,
+            "p90_us": lat.p90_us,
+            "p95_us": lat.p95_us,
+            "p99_us": lat.p99_us,
+            "p999_us": lat.p999_us,
+            "max_us": lat.max_us,
+            "window_index": window_index,
+        }))
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("get stats task failed: {err}")))??;
+    Ok(Json(payload))
 }
 
 type CounterTuple = (u64, u64, u64, u64, u64, u64);
@@ -405,38 +428,40 @@ fn stopped_run_stats_fallback(
     id: &str,
     default_latency: crate::engine::LatencyStats,
 ) -> Result<(CounterTuple, crate::engine::LatencyStats), ApiError> {
-    let conn = state.lock_db()?;
-    let windows = list_windows(&conn, id).unwrap_or_default();
-    let totals = if windows.is_empty() {
-        let (fb, _) = crate::report::load_worker_checkpoint_totals(&state.paths, id);
-        (
-            fb["samples"].as_u64().unwrap_or(0),
-            fb["success"].as_u64().unwrap_or(0),
-            fb["failure"].as_u64().unwrap_or(0),
-            fb["expected"].as_u64().unwrap_or(0),
-            fb["bytes"].as_u64().unwrap_or(0),
-            fb["dropped_details"].as_u64().unwrap_or(0),
-        )
-    } else {
-        let (mut samples, mut success, mut failure, mut expected, mut bytes, mut dropped) =
-            (0, 0, 0, 0, 0, 0);
-        for window in windows {
-            samples += window["samples"].as_u64().unwrap_or(0);
-            success += window["success"].as_u64().unwrap_or(0);
-            failure += window["failure"].as_u64().unwrap_or(0);
-            expected += window["expected"].as_u64().unwrap_or(0);
-            bytes += window["bytes"].as_u64().unwrap_or(0);
-            dropped += window["dropped_details"].as_u64().unwrap_or(0);
+    with_readonly_central(state, |conn| {
+        let windows = list_windows(conn, id).unwrap_or_default();
+        let totals = if windows.is_empty() {
+            let (fb, _) = crate::report::load_worker_checkpoint_totals(&state.paths, id);
+            (
+                fb["samples"].as_u64().unwrap_or(0),
+                fb["success"].as_u64().unwrap_or(0),
+                fb["failure"].as_u64().unwrap_or(0),
+                fb["expected"].as_u64().unwrap_or(0),
+                fb["bytes"].as_u64().unwrap_or(0),
+                fb["dropped_details"].as_u64().unwrap_or(0),
+            )
+        } else {
+            let (mut samples, mut success, mut failure, mut expected, mut bytes, mut dropped) =
+                (0, 0, 0, 0, 0, 0);
+            for window in windows {
+                samples += window["samples"].as_u64().unwrap_or(0);
+                success += window["success"].as_u64().unwrap_or(0);
+                failure += window["failure"].as_u64().unwrap_or(0);
+                expected += window["expected"].as_u64().unwrap_or(0);
+                bytes += window["bytes"].as_u64().unwrap_or(0);
+                dropped += window["dropped_details"].as_u64().unwrap_or(0);
+            }
+            (samples, success, failure, expected, bytes, dropped)
+        };
+        let mut blobs = crate::db::runs::latest_checkpoint_blobs(conn, id).unwrap_or_default();
+        if blobs.is_empty() {
+            let (_, fb_blobs) = crate::report::load_worker_checkpoint_totals(&state.paths, id);
+            blobs = fb_blobs;
         }
-        (samples, success, failure, expected, bytes, dropped)
-    };
-    let mut blobs = crate::db::runs::latest_checkpoint_blobs(&conn, id).unwrap_or_default();
-    if blobs.is_empty() {
-        let (_, fb_blobs) = crate::report::load_worker_checkpoint_totals(&state.paths, id);
-        blobs = fb_blobs;
-    }
-    let latency = crate::engine::merge_latency_stats(&blobs, 60_000_000).unwrap_or(default_latency);
-    Ok((totals, latency))
+        let latency =
+            crate::engine::merge_latency_stats(&blobs, 60_000_000).unwrap_or(default_latency);
+        Ok((totals, latency))
+    })
 }
 
 /// Second-level throughput series for live (single or multiprocess) and finished runs.
@@ -450,23 +475,47 @@ pub async fn get_timeseries(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     require_ready_auth(&state, &headers)?;
-    let _ = state.supervisor.get_run(&id)?;
-    let mut slots = if let Some(task) = state.supervisor.get(&id) {
-        if task.processes() > 1 {
-            let snaps = crate::engine::load_live_snapshots(&state.paths, &id, task.processes());
-            crate::engine::merge_live(&snaps, 60_000_000).map_or_default(|m| m.timeseries)
+    let state_bg = state.clone();
+    let points = tokio::task::spawn_blocking(move || -> Result<Vec<Value>, ApiError> {
+        let record = state_bg.supervisor.get_run(&id)?;
+        let mut slots = if let Some(task) = state_bg.supervisor.get(&id) {
+            if task.processes() > 1 {
+                let snaps =
+                    crate::engine::load_live_snapshots(&state_bg.paths, &id, task.processes());
+                crate::engine::merge_live(&snaps, 60_000_000).map_or_default(|m| m.timeseries)
+            } else {
+                task.metrics.timeseries_slots()
+            }
         } else {
-            task.metrics.timeseries_slots()
+            Vec::new()
+        };
+        if slots.is_empty() {
+            slots = with_readonly_central(&state_bg, |conn| {
+                Ok(crate::report::load_persisted_timeseries(
+                    &state_bg.paths,
+                    conn,
+                    &id,
+                ))
+            })?;
         }
-    } else {
-        Vec::new()
-    };
-    if slots.is_empty() {
-        let conn = state.lock_db()?;
-        slots = crate::report::load_persisted_timeseries(&state.paths, &conn, &id);
-    }
-    let per_sec = crate::report::breakdown::build_per_second_stats(&state.paths, &id);
-    let points = crate::report::ring_slots_to_json_with_samples(&slots, &per_sec);
+        // While a run is active, serve live ring buckets directly (they already
+        // carry avg latency and compact bucket percentiles) instead of scanning
+        // SQLite `samples` every 5 seconds and stalling WAL checkpoints.
+        if status_is_running(&record.status) {
+            return Ok(crate::report::ring_slots_to_json(&slots));
+        }
+        let sec_range = crate::report::slot_sec_range(&slots);
+        let per_sec = crate::report::breakdown::build_per_second_stats_in_range(
+            &state_bg.paths,
+            &id,
+            sec_range,
+        );
+        Ok(crate::report::ring_slots_to_json_with_samples(
+            &slots, &per_sec,
+        ))
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("timeseries task failed: {err}")))??;
     Ok(Json(json!({
         "capacity": RING_CAPACITY,
         "points": points,
@@ -484,9 +533,13 @@ pub async fn get_timeline(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     require_ready_auth(&state, &headers)?;
-    let _ = state.supervisor.get_run(&id)?;
-    let conn = state.lock_db()?;
-    let events = list_timeline(&conn, &id)?;
+    let state_bg = state.clone();
+    let events = tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
+        let _ = state_bg.supervisor.get_run(&id)?;
+        with_readonly_central(&state_bg, |conn| Ok(list_timeline(conn, &id)?))
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("timeline task failed: {err}")))??;
     Ok(Json(json!({ "events": events })))
 }
 
@@ -501,23 +554,32 @@ pub async fn get_windows(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     require_ready_auth(&state, &headers)?;
-    let record = state.supervisor.get_run(&id)?;
-    let processes = u32::try_from(record.processes).unwrap_or(1);
-    if processes > 1 && crate::run_assert::status_is_running(&record.status) {
-        let live = crate::engine::merge_worker_windows(&state.paths, &id, processes, None);
-        if !live.is_empty() {
-            return Ok(Json(json!({ "windows": live })));
+    let state_bg = state.clone();
+    let windows = tokio::task::spawn_blocking(move || -> Result<Vec<Value>, ApiError> {
+        let record = state_bg.supervisor.get_run(&id)?;
+        let processes = u32::try_from(record.processes).unwrap_or(1);
+        if processes > 1 && crate::run_assert::status_is_running(&record.status) {
+            let live = crate::engine::merge_worker_windows(&state_bg.paths, &id, processes, None);
+            if !live.is_empty() {
+                return Ok(live);
+            }
         }
-    }
-    let conn = state.lock_db()?;
-    let windows = list_windows(&conn, &id)?;
-    if windows.is_empty() && processes > 1 {
-        let merged =
-            crate::engine::merge_worker_windows(&state.paths, &id, processes, record.ended_at);
-        if !merged.is_empty() {
-            return Ok(Json(json!({ "windows": merged })));
+        let windows = with_readonly_central(&state_bg, |conn| Ok(list_windows(conn, &id)?))?;
+        if windows.is_empty() && processes > 1 {
+            let merged = crate::engine::merge_worker_windows(
+                &state_bg.paths,
+                &id,
+                processes,
+                record.ended_at,
+            );
+            if !merged.is_empty() {
+                return Ok(merged);
+            }
         }
-    }
+        Ok(windows)
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("windows task failed: {err}")))??;
     Ok(Json(json!({ "windows": windows })))
 }
 

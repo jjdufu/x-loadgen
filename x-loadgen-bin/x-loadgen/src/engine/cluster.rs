@@ -1,10 +1,11 @@
 //! Multi-process workers, QPS/request splits, and merged live stats.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
@@ -436,12 +437,49 @@ pub fn upsert_worker_window_record(
     write_atomic_json(&paths.worker_windows(run_id, worker_index), &records)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct WindowMergeCacheKey {
+    run_dir: PathBuf,
+    processes: u32,
+    close_open_at: Option<i64>,
+}
+
+type WindowFileStamp = Option<(u64, Option<SystemTime>)>;
+
+struct CachedMergedWindows {
+    stamps: Vec<WindowFileStamp>,
+    by_window: HashMap<i64, (Vec<WorkerWindowRecord>, serde_json::Value)>,
+    merged: Vec<serde_json::Value>,
+}
+
+const MAX_WINDOW_MERGE_CACHE_ENTRIES: usize = 64;
+
+fn window_merge_cache() -> &'static Mutex<HashMap<WindowMergeCacheKey, CachedMergedWindows>> {
+    static CACHE: OnceLock<Mutex<HashMap<WindowMergeCacheKey, CachedMergedWindows>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn worker_window_stamps(paths: &DataPaths, run_id: &str, processes: u32) -> Vec<WindowFileStamp> {
+    (0..processes)
+        .map(|worker| {
+            fs::metadata(paths.worker_windows(run_id, worker))
+                .ok()
+                .map(|m| (m.len(), m.modified().ok()))
+        })
+        .collect()
+}
+
 /// Merge every worker's window records into one row per `window_index`, in
 /// the same JSON shape as `run_windows` rows.
 ///
 /// A merged window spans the earliest start to the latest end across workers;
 /// it stays open (`ended_at = null`) while any worker's part is still open,
 /// unless `close_open_at` is given (used when consolidating a finished run).
+///
+/// Results are cached by worker file metadata `(size, mtime)` and incrementally
+/// per `window_index` so long multi-process loop runs do not repeatedly decode
+/// and merge thousands of historical window histograms on every poll.
 #[must_use]
 pub fn merge_worker_windows(
     paths: &DataPaths,
@@ -449,6 +487,26 @@ pub fn merge_worker_windows(
     processes: u32,
     close_open_at: Option<i64>,
 ) -> Vec<serde_json::Value> {
+    let key = WindowMergeCacheKey {
+        run_dir: paths.run_dir(run_id),
+        processes,
+        close_open_at,
+    };
+    let stamps = worker_window_stamps(paths, run_id, processes);
+    let prev_by_window = {
+        let cache = window_merge_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = cache.get(&key) {
+            if entry.stamps == stamps {
+                return entry.merged.clone();
+            }
+            Some(entry.by_window.clone())
+        } else {
+            None
+        }
+    };
+
     let mut by_index: std::collections::BTreeMap<i64, Vec<WorkerWindowRecord>> =
         std::collections::BTreeMap::new();
     for worker in 0..processes {
@@ -459,12 +517,37 @@ pub fn merge_worker_windows(
                 .push(record);
         }
     }
-    by_index
-        .into_iter()
-        .map(|(window_index, parts)| {
+    let mut next_by_window = HashMap::with_capacity(by_index.len());
+    let mut merged = Vec::with_capacity(by_index.len());
+    for (window_index, parts) in by_index {
+        let value = if let Some((prev_parts, prev_val)) = prev_by_window
+            .as_ref()
+            .and_then(|map| map.get(&window_index))
+            && *prev_parts == parts
+        {
+            prev_val.clone()
+        } else {
             merge_window_parts(window_index, &parts, processes, close_open_at)
-        })
-        .collect()
+        };
+        next_by_window.insert(window_index, (parts, value.clone()));
+        merged.push(value);
+    }
+
+    let mut cache = window_merge_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if cache.len() >= MAX_WINDOW_MERGE_CACHE_ENTRIES && !cache.contains_key(&key) {
+        cache.clear();
+    }
+    cache.insert(
+        key,
+        CachedMergedWindows {
+            stamps,
+            by_window: next_by_window,
+            merged: merged.clone(),
+        },
+    );
+    merged
 }
 
 fn merge_window_parts(
@@ -1035,6 +1118,64 @@ mod tests {
         assert_eq!(sealed[1].dropped_details, 1);
         assert_eq!(sealed[1].missed_sends, 2);
         assert!(!sealed[1].completed);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_worker_windows_cache_tracks_updates_incrementally() {
+        let dir = std::env::temp_dir().join(format!(
+            "x-loadgen-win-cache-{}-{}",
+            std::process::id(),
+            crate::engine::unix_now_ms()
+        ));
+        let paths = crate::db::DataPaths::new(&dir);
+        let run_id = "run-cache";
+        paths.ensure_run(run_id).expect("ensure run");
+
+        let w0 = super::WorkerWindowRecord {
+            window_index: 0,
+            started_at: 1_000,
+            ended_at: Some(2_000),
+            samples: 10,
+            success: 10,
+            failure: 0,
+            expected: 0,
+            bytes: 100,
+            dropped_details: 0,
+            missed_sends: 0,
+            histogram_b64: None,
+            completed: true,
+        };
+        super::upsert_worker_window_record(&paths, run_id, 0, w0.clone()).expect("write w0");
+        let first = super::merge_worker_windows(&paths, run_id, 1, None);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0]["samples"].as_u64(), Some(10));
+
+        // Second call hits file-stamp cache and returns identical result.
+        let cached = super::merge_worker_windows(&paths, run_id, 1, None);
+        assert_eq!(cached, first);
+
+        // Appending a second window invalidates stamp and merges the new window cleanly.
+        let w1 = super::WorkerWindowRecord {
+            window_index: 1,
+            started_at: 3_000,
+            ended_at: Some(4_000),
+            samples: 25,
+            success: 24,
+            failure: 1,
+            expected: 0,
+            bytes: 250,
+            dropped_details: 0,
+            missed_sends: 0,
+            histogram_b64: None,
+            completed: true,
+        };
+        super::upsert_worker_window_record(&paths, run_id, 0, w1).expect("write w1");
+        let updated = super::merge_worker_windows(&paths, run_id, 1, None);
+        assert_eq!(updated.len(), 2);
+        assert_eq!(updated[0]["samples"].as_u64(), Some(10));
+        assert_eq!(updated[1]["samples"].as_u64(), Some(25));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

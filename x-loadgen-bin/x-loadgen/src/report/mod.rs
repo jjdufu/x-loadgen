@@ -9,7 +9,7 @@ pub mod redact;
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result};
-use rusqlite::{Connection, params};
+use rusqlite::Connection;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -92,6 +92,9 @@ pub fn build_report(input: &ReportInput<'_>) -> Result<Value> {
         .filter(|&ms| ms > 0)
         .map(|ms| (ms as f64) / 1000.0);
 
+    let ring_slots = resolve_ring_slots(input);
+    let per_sec_range = slot_sec_range(&ring_slots);
+
     let bd_out = breakdown::build_breakdown(
         input.paths,
         &input.record.id,
@@ -100,10 +103,11 @@ pub fn build_report(input: &ReportInput<'_>) -> Result<Value> {
             effective_elapsed_secs,
             apdex_satisfied_ms,
             snapshot_redacted: &snapshot,
+            per_sec_range,
         },
     )?;
 
-    let timeseries = timeseries_points(input, &windows, &bd_out.per_second);
+    let timeseries = timeseries_points_from_slots(&ring_slots, &windows, &bd_out.per_second);
     let cb_report = if let Some(spec) = cb_spec {
         Some(callbacks::build_run_callbacks_report(
             input.paths,
@@ -179,10 +183,20 @@ pub fn compute_verdict(input: &ReportInput<'_>) -> Result<Verdict> {
     let (counters, latency_stats) = counters_and_latency(input, &windows)?;
     let percentiles = latency_stats_to_json(latency_stats);
     let parsed_snap = serde_json::from_str::<RunSnapshot>(&input.record.snapshot_json).ok();
-    let cb_metrics = if let Some(spec) = parsed_snap
+    let needs_callback_checks = parsed_snap
         .as_ref()
-        .and_then(|s| s.template.callbacks.as_ref())
-        .filter(|c| !c.is_empty())
+        .and_then(|s| s.assert.as_ref())
+        .is_some_and(AssertSpec::has_callback_checks);
+    // Avoid expensive full-table callback reconciliation during high-frequency polling
+    // on still-running runs (which always evaluate to `pending`) or when no callback
+    // assertions are configured. Full callback details remain available in `build_report`
+    // and terminal `compute_verdict`.
+    let cb_metrics = if !status_is_running(&input.record.status)
+        && needs_callback_checks
+        && let Some(spec) = parsed_snap
+            .as_ref()
+            .and_then(|s| s.template.callbacks.as_ref())
+            .filter(|c| !c.is_empty())
     {
         let timeline = list_timeline(input.conn, &input.record.id)?;
         callbacks::build_run_callbacks_report(
@@ -711,20 +725,38 @@ pub fn ring_slots_to_json_with_samples(
         .collect()
 }
 
-fn timeseries_points(
-    input: &ReportInput<'_>,
-    windows: &[Value],
-    per_sec: &BTreeMap<u64, PerSecondSampleStats>,
-) -> Vec<Value> {
+/// Inclusive `(min_unix_sec, max_unix_sec)` covered by non-empty ring slots.
+#[must_use]
+pub fn slot_sec_range(slots: &[RingSlot]) -> Option<(u64, u64)> {
+    let mut min_sec = u64::MAX;
+    let mut max_sec = 0_u64;
+    for slot in slots {
+        if slot.unix_sec == 0 {
+            continue;
+        }
+        min_sec = min_sec.min(slot.unix_sec);
+        max_sec = max_sec.max(slot.unix_sec);
+    }
+    (max_sec > 0 && min_sec <= max_sec).then_some((min_sec, max_sec))
+}
+
+fn resolve_ring_slots(input: &ReportInput<'_>) -> Vec<RingSlot> {
     if let Some(slots) = input.live_ring.as_ref() {
         let sorted = merge_timeseries_slots(slots.iter().cloned());
         if !sorted.is_empty() {
-            return ring_slots_to_json_with_samples(&sorted, per_sec);
+            return sorted;
         }
     }
-    let persisted = load_persisted_timeseries(input.paths, input.conn, &input.record.id);
-    if !persisted.is_empty() {
-        return ring_slots_to_json_with_samples(&persisted, per_sec);
+    load_persisted_timeseries(input.paths, input.conn, &input.record.id)
+}
+
+fn timeseries_points_from_slots(
+    slots: &[RingSlot],
+    windows: &[Value],
+    per_sec: &BTreeMap<u64, PerSecondSampleStats>,
+) -> Vec<Value> {
+    if !slots.is_empty() {
+        return ring_slots_to_json_with_samples(slots, per_sec);
     }
     windows
         .iter()
@@ -978,90 +1010,118 @@ fn load_worker_samples(
             (Some(c.end_unix_ms), tie)
         }
     };
-    let sql = "SELECT seq, start_unix_ms, end_unix_ms, latency_us, protocol, http_method,
-                      product_id, product_name, request_index, http_status, success, expected,
-                      reason, error_class, request_id, error, request_bytes, response_bytes,
-                      queue_us, ttfb_us, transfer_us, crypto_seal_us, crypto_unseal_us,
-                      token_wait_us, customer_name, trace_id, trace_echo,
-                      warmup, captures, response_body
-               FROM samples
-               WHERE (?1 IS NULL OR product_id = ?1)
-                 AND (?2 IS NULL OR success = ?2)
-                 AND (?3 IS NULL OR end_unix_ms >= ?3)
-                 AND (?4 IS NULL OR end_unix_ms <= ?4)
-                 AND (?5 IS NULL OR error_class = ?5)
-                 AND (?6 IS NULL OR latency_us >= ?6)
-                 AND (?7 IS NULL OR end_unix_ms > ?7 OR (end_unix_ms = ?7 AND seq > ?8))
-                 AND (?10 IS NULL OR customer_name = ?10)
-                 AND (?11 IS NULL OR request_id = ?11)
-                 AND (?12 IS NULL OR trace_id = ?12)
-               ORDER BY end_unix_ms, seq
-               LIMIT ?9";
     let exact = |value: Option<&String>| {
         value
             .map(|text| text.trim().to_string())
             .filter(|text| !text.is_empty())
     };
-    let success = query.success.map(i64::from);
-    let error_class = query
+    let mut clauses: Vec<&'static str> = Vec::new();
+    let mut values: Vec<rusqlite::types::Value> = Vec::new();
+    if let Some(product_id) = query.product_id.as_deref() {
+        clauses.push("product_id = ?");
+        values.push(product_id.to_string().into());
+    }
+    if let Some(success) = query.success {
+        clauses.push("success = ?");
+        values.push(i64::from(success).into());
+    }
+    if let Some(from_ms) = query.from_ms {
+        clauses.push("end_unix_ms >= ?");
+        values.push(from_ms.into());
+    }
+    if let Some(to_ms) = query.to_ms {
+        clauses.push("end_unix_ms <= ?");
+        values.push(to_ms.into());
+    }
+    if let Some(error_class) = query
         .error_class
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+    {
+        clauses.push("error_class = ?");
+        values.push(error_class.to_string().into());
+    }
+    if let Some(min_latency_us) = query.min_latency_us {
+        clauses.push("latency_us >= ?");
+        values.push(min_latency_us.into());
+    }
+    if let Some(after_end) = after_end {
+        // Explicit `end_unix_ms >= ?` lets SQLite seek `idx_samples_end` directly
+        // instead of scanning from the start of the table on subsequent pages.
+        clauses.push("end_unix_ms >= ? AND (end_unix_ms > ? OR seq > ?)");
+        values.push(after_end.into());
+        values.push(after_end.into());
+        values.push(tie_seq.into());
+    }
+    if let Some(tenant) = exact(query.tenant.as_ref()) {
+        clauses.push("customer_name = ?");
+        values.push(tenant.into());
+    }
+    if let Some(request_id) = exact(query.request_id.as_ref()) {
+        clauses.push("request_id = ?");
+        values.push(request_id.into());
+    }
+    if let Some(trace_id) = exact(query.trace_id.as_ref()).map(|id| id.to_ascii_lowercase()) {
+        clauses.push("trace_id = ?");
+        values.push(trace_id.into());
+    }
     let fetch = i64::try_from(limit + 1).unwrap_or(i64::MAX);
-    let mut stmt = conn.prepare(sql).context("prepare samples query")?;
+    values.push(fetch.into());
+    let where_sql = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {}", clauses.join(" AND "))
+    };
+    let sql = format!(
+        "SELECT seq, start_unix_ms, end_unix_ms, latency_us, protocol, http_method,
+                product_id, product_name, request_index, http_status, success, expected,
+                reason, error_class, request_id, error, request_bytes, response_bytes,
+                queue_us, ttfb_us, transfer_us, crypto_seal_us, crypto_unseal_us,
+                token_wait_us, customer_name, trace_id, trace_echo,
+                warmup, captures, response_body
+         FROM samples
+         {where_sql}
+         ORDER BY end_unix_ms, seq
+         LIMIT ?"
+    );
+    let mut stmt = conn.prepare(&sql).context("prepare samples query")?;
     let rows = stmt
-        .query_map(
-            params![
-                query.product_id.as_deref(),
-                success,
-                query.from_ms,
-                query.to_ms,
-                error_class,
-                query.min_latency_us,
-                after_end,
-                tie_seq,
-                fetch,
-                exact(query.tenant.as_ref()),
-                exact(query.request_id.as_ref()),
-                exact(query.trace_id.as_ref()).map(|id| id.to_ascii_lowercase()),
-            ],
-            |row| {
-                Ok(SampleRow {
-                    worker,
-                    seq: row.get(0)?,
-                    start_unix_ms: row.get(1)?,
-                    end_unix_ms: row.get(2)?,
-                    latency_us: row.get(3)?,
-                    protocol: row.get(4)?,
-                    http_method: row.get(5)?,
-                    product_id: row.get(6)?,
-                    product_name: row.get(7)?,
-                    request_index: row.get(8)?,
-                    http_status: row.get(9)?,
-                    success: row.get::<_, i64>(10)? != 0,
-                    expected: row.get::<_, i64>(11)? != 0,
-                    reason: row.get(12)?,
-                    error_class: row.get(13)?,
-                    request_id: row.get(14)?,
-                    error: row.get(15)?,
-                    request_bytes: row.get(16)?,
-                    response_bytes: row.get(17)?,
-                    queue_us: row.get(18)?,
-                    ttfb_us: row.get(19)?,
-                    transfer_us: row.get(20)?,
-                    crypto_seal_us: row.get(21)?,
-                    crypto_unseal_us: row.get(22)?,
-                    token_wait_us: row.get(23)?,
-                    customer_name: row.get(24)?,
-                    trace_id: row.get(25)?,
-                    trace_echo: row.get(26)?,
-                    warmup: row.get::<_, i64>(27)? != 0,
-                    captures: row.get(28)?,
-                    response_body: row.get(29)?,
-                })
-            },
-        )
+        .query_map(rusqlite::params_from_iter(values.iter()), |row| {
+            Ok(SampleRow {
+                worker,
+                seq: row.get(0)?,
+                start_unix_ms: row.get(1)?,
+                end_unix_ms: row.get(2)?,
+                latency_us: row.get(3)?,
+                protocol: row.get(4)?,
+                http_method: row.get(5)?,
+                product_id: row.get(6)?,
+                product_name: row.get(7)?,
+                request_index: row.get(8)?,
+                http_status: row.get(9)?,
+                success: row.get::<_, i64>(10)? != 0,
+                expected: row.get::<_, i64>(11)? != 0,
+                reason: row.get(12)?,
+                error_class: row.get(13)?,
+                request_id: row.get(14)?,
+                error: row.get(15)?,
+                request_bytes: row.get(16)?,
+                response_bytes: row.get(17)?,
+                queue_us: row.get(18)?,
+                ttfb_us: row.get(19)?,
+                transfer_us: row.get(20)?,
+                crypto_seal_us: row.get(21)?,
+                crypto_unseal_us: row.get(22)?,
+                token_wait_us: row.get(23)?,
+                customer_name: row.get(24)?,
+                trace_id: row.get(25)?,
+                trace_echo: row.get(26)?,
+                warmup: row.get::<_, i64>(27)? != 0,
+                captures: row.get(28)?,
+                response_body: row.get(29)?,
+            })
+        })
         .context("query samples")?;
     rows.collect::<rusqlite::Result<Vec<_>>>()
         .context("read samples")

@@ -1,6 +1,9 @@
 //! Report, sample-page, and SSE handlers for a single run.
 
+use std::collections::HashMap;
 use std::convert::Infallible;
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use axum::Json;
@@ -51,9 +54,17 @@ pub async fn compare_reports(
             "both base and target run IDs are required",
         ));
     }
-    let base = load_report(&state, base_id)?;
-    let target = load_report(&state, target_id)?;
-    Ok(Json(build_comparison(&base, &target)))
+    let base_id = base_id.to_string();
+    let target_id = target_id.to_string();
+    let state_bg = state.clone();
+    let comparison = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
+        let base = load_report(&state_bg, &base_id)?;
+        let target = load_report(&state_bg, &target_id)?;
+        Ok(build_comparison(&base, &target))
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("compare task failed: {err}")))??;
+    Ok(Json(comparison))
 }
 
 /// JSON report (inline).
@@ -67,7 +78,11 @@ pub async fn get_report(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     require_ready_auth(&state, &headers)?;
-    Ok(Json(load_report(&state, &id)?))
+    let state_bg = state.clone();
+    let report = tokio::task::spawn_blocking(move || load_report(&state_bg, &id))
+        .await
+        .map_err(|err| ApiError::internal(format!("report task failed: {err}")))??;
+    Ok(Json(report))
 }
 
 /// Download the same report as `report.json`.
@@ -81,8 +96,14 @@ pub async fn download_report_json(
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     require_ready_auth(&state, &headers)?;
-    let report = load_report(&state, &id)?;
-    let body = serde_json::to_vec_pretty(&report).unwrap_or_else(|_| b"{}".to_vec());
+    let state_bg = state.clone();
+    let id_bg = id.clone();
+    let body = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, ApiError> {
+        let report = load_report(&state_bg, &id_bg)?;
+        Ok(serde_json::to_vec_pretty(&report).unwrap_or_else(|_| b"{}".to_vec()))
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("report json task failed: {err}")))??;
     Ok(download_body(
         body,
         "application/json; charset=utf-8",
@@ -101,9 +122,16 @@ pub async fn download_report_html(
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     require_ready_auth(&state, &headers)?;
-    let report = load_report(&state, &id)?;
+    let state_bg = state.clone();
+    let id_bg = id.clone();
+    let body = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, ApiError> {
+        let report = load_report(&state_bg, &id_bg)?;
+        Ok(html::render(&report).into_bytes())
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("report html task failed: {err}")))??;
     Ok(download_body(
-        html::render(&report).into_bytes(),
+        body,
         "text/html; charset=utf-8",
         &format!("run-{id}-report.html"),
     ))
@@ -125,8 +153,18 @@ pub async fn list_samples(
     query
         .validate()
         .map_err(|message| ApiError::bad_request("invalid_request", message))?;
-    let record = state.supervisor.get_run(&id)?;
-    let page = query_samples(&state.paths, &id, &record.snapshot_json, &query)?;
+    let state_bg = state.clone();
+    let page = tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
+        let record = state_bg.supervisor.get_run(&id)?;
+        Ok(query_samples(
+            &state_bg.paths,
+            &id,
+            &record.snapshot_json,
+            &query,
+        )?)
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("samples query task failed: {err}")))??;
     Ok(Json(json!({
         "items": page.items,
         "next": page.next,
@@ -186,7 +224,12 @@ pub async fn get_events(
             if tick > 0 {
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
-            let (payload, active) = event_payload(&state, &id);
+            let state_tick = state.clone();
+            let id_tick = id.clone();
+            let (payload, active) =
+                tokio::task::spawn_blocking(move || event_payload(&state_tick, &id_tick))
+                    .await
+                    .unwrap_or_else(|_| (json!({ "error": "event snapshot failed" }), false));
             let event = Event::default().event("stats").data(payload.to_string());
             Some((
                 Ok(event),
@@ -197,19 +240,56 @@ pub async fn get_events(
     Ok(Sse::new(stream.boxed()).keep_alive(KeepAlive::default()))
 }
 
+/// Execute a read-only report query against a dedicated WAL read-only connection
+/// so long-running report/verdict scans never hold the global `AppState.db` mutex
+/// (which would otherwise stall auth checks, traffic patches, and checkpoints).
+pub(crate) fn with_readonly_central<T>(
+    state: &AppState,
+    f: impl FnOnce(&rusqlite::Connection) -> Result<T, ApiError>,
+) -> Result<T, ApiError> {
+    if let Ok(ro) = crate::db::open_central_readonly(&state.paths) {
+        return f(&ro);
+    }
+    let conn = state.lock_db()?;
+    f(&conn)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct TerminalVerdictKey {
+    db_path: PathBuf,
+    run_id: String,
+    status: String,
+    ended_at: Option<i64>,
+}
+
+const MAX_VERDICT_CACHE_ENTRIES: usize = 512;
+
+fn terminal_verdict_cache() -> &'static Mutex<HashMap<TerminalVerdictKey, Verdict>> {
+    static CACHE: OnceLock<Mutex<HashMap<TerminalVerdictKey, Verdict>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn record_has_callbacks(record: &RunRecord) -> bool {
+    serde_json::from_str::<crate::engine::RunSnapshot>(&record.snapshot_json)
+        .ok()
+        .and_then(|s| s.template.callbacks)
+        .is_some_and(|c| !c.is_empty())
+}
+
 fn load_report(state: &AppState, id: &str) -> Result<Value, ApiError> {
     let record = state.supervisor.get_run(id)?;
     let (live_counters, live_latency, live_ring) = live_inputs(state, &record);
-    let conn = state.lock_db()?;
-    let input = ReportInput {
-        paths: &state.paths,
-        conn: &conn,
-        record: &record,
-        live_counters,
-        live_latency,
-        live_ring,
-    };
-    Ok(build_report(&input)?)
+    with_readonly_central(state, |conn| {
+        let input = ReportInput {
+            paths: &state.paths,
+            conn,
+            record: &record,
+            live_counters,
+            live_latency,
+            live_ring,
+        };
+        Ok(build_report(&input)?)
+    })
 }
 
 /// Evaluate assertions for a known run record.
@@ -218,17 +298,48 @@ fn load_report(state: &AppState, id: &str) -> Result<Value, ApiError> {
 ///
 /// Returns a storage error when window or histogram data cannot be read.
 pub(crate) fn load_verdict(state: &AppState, record: &RunRecord) -> Result<Verdict, ApiError> {
+    let cacheable = !crate::run_assert::status_is_running(&record.status)
+        && state.supervisor.get(&record.id).is_none()
+        && !record_has_callbacks(record);
+    let cache_key = cacheable.then(|| TerminalVerdictKey {
+        db_path: state.paths.central_db(),
+        run_id: record.id.clone(),
+        status: record.status.clone(),
+        ended_at: record.ended_at,
+    });
+    if let Some(key) = cache_key.as_ref()
+        && let Some(cached) = terminal_verdict_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(key)
+            .cloned()
+    {
+        return Ok(cached);
+    }
+
     let (live_counters, live_latency, live_ring) = live_inputs(state, record);
-    let conn = state.lock_db()?;
-    let input = ReportInput {
-        paths: &state.paths,
-        conn: &conn,
-        record,
-        live_counters,
-        live_latency,
-        live_ring,
-    };
-    Ok(compute_verdict(&input)?)
+    let verdict = with_readonly_central(state, |conn| {
+        let input = ReportInput {
+            paths: &state.paths,
+            conn,
+            record,
+            live_counters,
+            live_latency,
+            live_ring,
+        };
+        Ok(compute_verdict(&input)?)
+    })?;
+
+    if let Some(key) = cache_key {
+        let mut cache = terminal_verdict_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.len() >= MAX_VERDICT_CACHE_ENTRIES {
+            cache.clear();
+        }
+        cache.insert(key, verdict.clone());
+    }
+    Ok(verdict)
 }
 
 fn live_inputs(

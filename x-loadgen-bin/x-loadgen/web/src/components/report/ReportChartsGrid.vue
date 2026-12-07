@@ -394,6 +394,15 @@ function getOrInit(key: string, el: HTMLDivElement | null): EChartsType | null {
   return c;
 }
 
+function pad2(n: number): string {
+  return n < 10 ? `0${n}` : `${n}`;
+}
+
+function formatClock(ms: number): string {
+  const d = new Date(ms);
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+}
+
 function toMs(v: number | null | undefined): number | null {
   return v == null ? null : Number((v / 1000).toFixed(2));
 }
@@ -419,14 +428,20 @@ function renderAll(): void {
     const raw = p.unix_sec ?? p.started_at;
     if (!raw) return "";
     const ms = raw > 1e11 ? raw : raw * 1000;
-    return new Date(ms).toLocaleTimeString("zh-CN", { hour12: false });
+    return formatClock(ms);
   });
   const showDot = props.series.length <= 2;
+  const animateSeries = props.series.length <= 300;
+  const animateWindows = props.windows.length <= 200;
 
   // Warmup markArea & timeline markLines
+  const secToIdx = new Map<number, number>();
   const warmupAreas: { xAxis: string; name?: string }[][] = [];
   let wStart: number | null = null;
   props.series.forEach((p, idx) => {
+    if (p.unix_sec != null && !secToIdx.has(p.unix_sec)) {
+      secToIdx.set(p.unix_sec, idx);
+    }
     if (p.warmup && wStart === null) wStart = idx;
     if ((!p.warmup || idx === props.series.length - 1) && wStart !== null) {
       const endIdx = p.warmup ? idx : idx - 1;
@@ -441,8 +456,8 @@ function renderAll(): void {
   for (const ev of props.timeline) {
     if (!["traffic", "resume", "interrupted", "stop"].includes(ev.event)) continue;
     const sec = Math.floor(ev.ts / 1000);
-    const idx = props.series.findIndex((p) => p.unix_sec === sec);
-    if (idx >= 0) {
+    const idx = secToIdx.get(sec);
+    if (idx !== undefined) {
       const lbl =
         ev.event === "traffic"
           ? "调参"
@@ -464,6 +479,7 @@ function renderAll(): void {
   if (cTp) {
     cTp.setOption(
       {
+        animation: animateSeries,
         backgroundColor: "transparent",
         tooltip,
         grid: { left: 46, right: 16, top: 34, bottom: 26 },
@@ -494,6 +510,7 @@ function renderAll(): void {
   if (cLat) {
     cLat.setOption(
       {
+        animation: animateSeries,
         backgroundColor: "transparent",
         tooltip,
         grid: { left: 48, right: 16, top: 34, bottom: 26 },
@@ -518,6 +535,7 @@ function renderAll(): void {
     if (corrMode.value === "dual") {
       cCorr.setOption(
         {
+          animation: animateSeries,
           backgroundColor: "transparent",
           tooltip,
           grid: { left: 46, right: 50, top: 34, bottom: 26 },
@@ -545,6 +563,7 @@ function renderAll(): void {
         .map((p) => [p.samples, toMs(p.p99_us)]);
       cCorr.setOption(
         {
+          animation: animateSeries,
           backgroundColor: "transparent",
           tooltip: {
             trigger: "item",
@@ -599,6 +618,7 @@ function renderAll(): void {
   if (cErr) {
     cErr.setOption(
       {
+        animation: animateSeries,
         backgroundColor: "transparent",
         tooltip,
         grid: { left: 46, right: 44, top: 34, bottom: 26 },
@@ -623,6 +643,7 @@ function renderAll(): void {
     const toKB = (v: number | undefined) => Number(((v ?? 0) / 1024).toFixed(2));
     cBw.setOption(
       {
+        animation: animateSeries,
         backgroundColor: "transparent",
         tooltip,
         grid: { left: 50, right: 16, top: 34, bottom: 26 },
@@ -738,6 +759,7 @@ function renderAll(): void {
     if (cWin) {
       cWin.setOption(
         {
+          animation: animateWindows,
           backgroundColor: "transparent",
           tooltip,
           grid: { left: 48, right: 50, top: 32, bottom: 26 },

@@ -61,10 +61,16 @@ impl AssertSpec {
             && self.max_ms.is_none()
             && self.max_error_rate.is_none()
             && self.min_qps_ratio.is_none()
-            && self.min_callback_delivery_rate.is_none()
-            && self.max_callback_invalid_signatures.is_none()
-            && self.callback_p95_ms.is_none()
-            && self.callback_p99_ms.is_none()
+            && !self.has_callback_checks()
+    }
+
+    /// `true` when any callback-specific SLA threshold is configured.
+    #[must_use]
+    pub fn has_callback_checks(&self) -> bool {
+        self.min_callback_delivery_rate.is_some()
+            || self.max_callback_invalid_signatures.is_some()
+            || self.callback_p95_ms.is_some()
+            || self.callback_p99_ms.is_some()
     }
 
     /// Reject non-positive latencies, error rates outside `[0, 1]`, or a

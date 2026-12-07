@@ -628,17 +628,21 @@
         </UiCard>
 
         <!-- Collapsible Engineering Diagnostics Appendix (collapsed by default) -->
-        <details class="group overflow-hidden rounded-[10px] border border-border/75 bg-card shadow-[var(--card-shadow)]">
+        <details
+          :open="appendixOpen"
+          class="group overflow-hidden rounded-[10px] border border-border/75 bg-card shadow-[var(--card-shadow)]"
+          @toggle="onAppendixToggle"
+        >
           <summary
             class="flex cursor-pointer items-center justify-between px-4 py-3 text-[13px] font-semibold text-foreground select-none transition-colors hover:bg-muted/40"
           >
             <span>工程诊断与明细（协议耗时拆解 · 样本检索 · 时间线 · 快照）</span>
             <span class="font-mono text-[11px] font-normal text-muted-foreground">
-              展开查看
+              {{ appendixOpen ? "收起" : "展开查看" }}
             </span>
           </summary>
 
-          <div class="border-t border-border">
+          <div v-if="appendixOpen" class="border-t border-border">
             <div
               class="flex h-10 items-center gap-1 overflow-x-auto border-b border-border bg-surface/50 px-3 select-none"
               role="tablist"
@@ -980,9 +984,15 @@ const tuneQpsMax = ref(100);
 const tuneConcMin = ref(4);
 const tuneConcMax = ref(32);
 const tuneIntervalSecs = ref(15);
+const appendixOpen = ref(false);
+let samplesLoaded = false;
 const activeDetailTab = ref<
   "charts" | "samples" | "windows" | "timeline" | "snapshot"
 >("charts");
+
+function onAppendixToggle(ev: Event): void {
+  appendixOpen.value = Boolean((ev.target as { open?: boolean } | null)?.open);
+}
 
 let sse: EventSource | null = null;
 let pollTimer: number | null = null;
@@ -1325,9 +1335,9 @@ async function handleRerun(): Promise<void> {
   }
 }
 
-async function refreshAll(): Promise<void> {
+async function refreshAll(force = false): Promise<void> {
   if (refreshInFlight) {
-    refreshQueued = true;
+    if (force) refreshQueued = true;
     return refreshInFlight;
   }
   const generation = loadGeneration;
@@ -1344,6 +1354,7 @@ async function refreshAll(): Promise<void> {
       }
       throw err;
     } finally {
+      lastFullRefreshAt = Date.now();
       refreshInFlight = null;
     }
   })();
@@ -1424,7 +1435,7 @@ function syncLiveStream(wasLive: boolean): void {
   } else if (!live && (sse || pollTimer !== null)) {
     stopLiveStream();
   }
-  if (wasLive && !live) {
+  if (wasLive && !live && samplesLoaded) {
     void loadSamples("reload").catch(() => {});
   }
 }
@@ -1441,11 +1452,13 @@ function applyStatsTick(raw: string): void {
   const statusChanged = Boolean(
     payload.status && run.value && payload.status !== run.value.status,
   );
-  if (
-    statusChanged ||
+  if (statusChanged) {
+    void refreshAll(true).catch(() => {});
+  } else if (
+    !refreshInFlight &&
     Date.now() - lastFullRefreshAt >= FULL_REFRESH_INTERVAL_MS
   ) {
-    void refreshAll().catch(() => {});
+    void refreshAll(false).catch(() => {});
   }
 }
 
@@ -1490,6 +1503,7 @@ async function loadSamples(
       { silent },
     );
     if (disposed || generation !== loadGeneration || seq !== sampleRequestSeq) return;
+    samplesLoaded = true;
     samples.value = mode === "more" ? [...samples.value, ...page.items] : page.items;
     sampleNextCursor.value = page.next;
   } finally {
@@ -1539,6 +1553,7 @@ async function loadRun(): Promise<void> {
   const generation = ++loadGeneration;
   stopLiveStream();
   initializedInputs = false;
+  samplesLoaded = false;
   run.value = null;
   stats.value = null;
   summary.value = null;
@@ -1553,12 +1568,22 @@ async function loadRun(): Promise<void> {
   loadError.value = null;
   refreshError.value = null;
   try {
-    await Promise.all([refreshAll(), loadSamples("search", true)]);
+    const tasks: Promise<void>[] = [refreshAll(true)];
+    if (appendixOpen.value && activeDetailTab.value === "samples") {
+      tasks.push(loadSamples("search", true));
+    }
+    await Promise.all(tasks);
   } catch (err) {
     if (disposed || generation !== loadGeneration) return;
     loadError.value = err instanceof Error ? err.message : String(err);
   }
 }
+
+watch([appendixOpen, activeDetailTab], ([open, tab]) => {
+  if (open && tab === "samples" && !samplesLoaded && id.value && !sampleLoading.value) {
+    void loadSamples("search", true).catch(() => {});
+  }
+});
 
 watch(id, () => {
   if (route.name !== "run-detail" || !route.params.id) return;
@@ -1566,12 +1591,14 @@ watch(id, () => {
 });
 
 watch(isWindowFocused, (focused) => {
-  if (focused && isRunning.value) void refreshAll().catch(() => {});
+  if (focused && isRunning.value) void refreshAll(false).catch(() => {});
 });
 
 function retryRefresh(): void {
-  void refreshAll().catch(() => {});
-  void loadSamples("reload").catch(() => {});
+  void refreshAll(true).catch(() => {});
+  if (samplesLoaded) {
+    void loadSamples("reload").catch(() => {});
+  }
 }
 
 async function handleStop(): Promise<void> {
@@ -1587,8 +1614,10 @@ async function handleStop(): Promise<void> {
   try {
     await api.stopRun(id.value);
     toast.info("已发送停止信号");
-    await refreshAll().catch(() => {});
-    await loadSamples("reload").catch(() => {});
+    await refreshAll(true).catch(() => {});
+    if (samplesLoaded) {
+      await loadSamples("reload").catch(() => {});
+    }
   } finally {
     actionBusy.value = null;
   }
@@ -1600,7 +1629,7 @@ async function handleResume(): Promise<void> {
   try {
     await api.resumeRun(id.value);
     toast.success("已恢复运行");
-    await refreshAll().catch(() => {});
+    await refreshAll(true).catch(() => {});
   } finally {
     actionBusy.value = null;
   }
@@ -1632,7 +1661,7 @@ async function applyTrafficPatch(): Promise<void> {
       });
     }
     toast.success("流量参数已下发");
-    await refreshAll().catch(() => {});
+    await refreshAll(true).catch(() => {});
   } finally {
     actionBusy.value = null;
   }

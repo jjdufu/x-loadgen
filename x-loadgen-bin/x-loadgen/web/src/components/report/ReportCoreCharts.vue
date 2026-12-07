@@ -87,11 +87,16 @@ const hasLatencySeries = computed(() =>
   ),
 );
 
+function pad2(n: number): string {
+  return n < 10 ? `0${n}` : `${n}`;
+}
+
 function formatSec(p: TimePoint): string {
   const raw = p.unix_sec ?? p.started_at;
   if (!raw) return "";
   const ms = raw > 1e11 ? raw : raw * 1000;
-  return new Date(ms).toLocaleTimeString("zh-CN", { hour12: false });
+  const d = new Date(ms);
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
 }
 
 function toMs(us: number | null | undefined): number | null {
@@ -106,10 +111,16 @@ function renderCharts(): void {
   const splitColor = dark ? "rgba(255,255,255,0.06)" : "rgba(15,23,42,0.06)";
   const labels = pts.map(formatSec);
   const showSym = pts.length <= 2;
+  const smoothLine = pts.length <= 300;
+  const animate = pts.length <= 300;
 
+  const secToIdx = new Map<number, number>();
   const warmupAreas: [{ xAxis: string }, { xAxis: string }][] = [];
   let wStart: number | null = null;
   pts.forEach((p, idx) => {
+    if (p.unix_sec != null && !secToIdx.has(p.unix_sec)) {
+      secToIdx.set(p.unix_sec, idx);
+    }
     if (p.warmup && wStart === null) wStart = idx;
     if ((!p.warmup || idx === pts.length - 1) && wStart !== null) {
       const endIdx = p.warmup ? idx : idx - 1;
@@ -128,8 +139,8 @@ function renderCharts(): void {
   for (const ev of props.timeline) {
     if (!(ev.event in labelMap)) continue;
     const sec = Math.floor(ev.ts / 1000);
-    const idx = pts.findIndex((p) => p.unix_sec === sec);
-    if (idx >= 0) {
+    const idx = secToIdx.get(sec);
+    if (idx !== undefined) {
       eventLines.push({ xAxis: labels[idx], name: labelMap[ev.event] });
     }
   }
@@ -138,6 +149,7 @@ function renderCharts(): void {
     if (!throughputChart) throughputChart = initChart(throughputEl.value);
     throughputChart.setOption(
       {
+        animation: animate,
         backgroundColor: "transparent",
         tooltip: { trigger: "axis" },
         legend: {
@@ -162,7 +174,7 @@ function renderCharts(): void {
             name: "总请求/s",
             type: "line",
             showSymbol: showSym,
-            smooth: true,
+            smooth: smoothLine,
             lineStyle: { width: 2 },
             itemStyle: { color: "#3b82f6" },
             data: pts.map((p) => p.samples || 0),
@@ -181,7 +193,7 @@ function renderCharts(): void {
             name: "成功/s",
             type: "line",
             showSymbol: showSym,
-            smooth: true,
+            smooth: smoothLine,
             lineStyle: { width: 1.5 },
             itemStyle: { color: "#10b981" },
             data: pts.map((p) => p.success || 0),
@@ -190,7 +202,7 @@ function renderCharts(): void {
             name: "失败/s",
             type: "line",
             showSymbol: showSym,
-            smooth: true,
+            smooth: smoothLine,
             lineStyle: { width: 1.5 },
             itemStyle: { color: "#f43f5e" },
             data: pts.map((p) => p.failure || 0),
@@ -205,6 +217,7 @@ function renderCharts(): void {
     if (!latencyChart) latencyChart = initChart(latencyEl.value);
     latencyChart.setOption(
       {
+        animation: animate,
         backgroundColor: "transparent",
         tooltip: { trigger: "axis" },
         legend: {
@@ -229,7 +242,7 @@ function renderCharts(): void {
             name: "Avg",
             type: "line",
             showSymbol: showSym,
-            smooth: true,
+            smooth: smoothLine,
             lineStyle: { width: 1.5, type: "dashed" },
             itemStyle: { color: "#64748b" },
             data: pts.map((p) => toMs(p.avg_latency_us)),
@@ -238,7 +251,7 @@ function renderCharts(): void {
             name: "P50",
             type: "line",
             showSymbol: showSym,
-            smooth: true,
+            smooth: smoothLine,
             lineStyle: { width: 1.5 },
             itemStyle: { color: "#10b981" },
             data: pts.map((p) => toMs(p.p50_us)),
@@ -247,7 +260,7 @@ function renderCharts(): void {
             name: "P95",
             type: "line",
             showSymbol: showSym,
-            smooth: true,
+            smooth: smoothLine,
             lineStyle: { width: 2 },
             itemStyle: { color: "#f59e0b" },
             data: pts.map((p) => toMs(p.p95_us)),
@@ -256,7 +269,7 @@ function renderCharts(): void {
             name: "P99",
             type: "line",
             showSymbol: showSym,
-            smooth: true,
+            smooth: smoothLine,
             lineStyle: { width: 2 },
             itemStyle: { color: "#f43f5e" },
             data: pts.map((p) => toMs(p.p99_us)),

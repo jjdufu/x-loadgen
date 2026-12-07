@@ -80,6 +80,10 @@ pub struct BreakdownContext<'a> {
     pub effective_elapsed_secs: Option<f64>,
     pub apdex_satisfied_ms: f64,
     pub snapshot_redacted: &'a Value,
+    /// Optional inclusive `[min_unix_sec, max_unix_sec]` window to collect per-second
+    /// latency histograms for. Bounding this to the active timeseries ring avoids
+    /// allocating tens of thousands of per-second histograms on multi-hour runs.
+    pub per_sec_range: Option<(u64, u64)>,
 }
 
 struct PhaseAcc {
@@ -369,10 +373,19 @@ struct SecAcc {
     error_classes: BTreeMap<String, u64>,
 }
 
+/// Compact 2-sigfig histogram (~20 KiB vs ~136 KiB at 3-sigfig) used strictly
+/// for per-second chart percentiles.
+fn new_per_sec_histogram() -> Result<Histogram<u64>> {
+    let mut hist = Histogram::new_with_bounds(1, 60_000_000, 2)
+        .context("create per-second latency histogram")?;
+    hist.auto(true);
+    Ok(hist)
+}
+
 impl SecAcc {
     fn new() -> Result<Self> {
         Ok(Self {
-            hist: new_latency_histogram(60_000_000)?,
+            hist: new_per_sec_histogram()?,
             error_classes: BTreeMap::new(),
         })
     }
@@ -779,9 +792,13 @@ pub fn build_breakdown(
                 }
             }
 
-            // Latency histogram & per-second stats
+            // Latency histogram & per-second stats (bounded to the ring range when provided)
             let sec = u64::try_from((row.end_unix_ms / 1000).max(0)).unwrap_or(0);
-            if sec > 0 && !per_sec.contains_key(&sec) {
+            let track_sec = sec > 0
+                && ctx
+                    .per_sec_range
+                    .is_none_or(|(lo, hi)| sec >= lo && sec <= hi);
+            if track_sec && !per_sec.contains_key(&sec) {
                 per_sec.insert(sec, SecAcc::new()?);
             }
             if let Ok(us) = u64::try_from(row.latency_us)
@@ -793,7 +810,8 @@ pub fn build_breakdown(
                     .position(|&edge| us <= edge)
                     .unwrap_or(HIST_EDGES_US.len());
                 lat_buckets[idx] += 1;
-                if let Some(acc) = per_sec.get_mut(&sec)
+                if track_sec
+                    && let Some(acc) = per_sec.get_mut(&sec)
                     && acc.hist.record(us).is_err()
                 {
                     acc.hist.saturating_record(us);
@@ -802,7 +820,7 @@ pub fn build_breakdown(
 
             if !row.success && !row.expected {
                 let class = row.error_class.clone().unwrap_or_else(|| "unknown".into());
-                if let Some(acc) = per_sec.get_mut(&sec) {
+                if track_sec && let Some(acc) = per_sec.get_mut(&sec) {
                     *acc.error_classes.entry(class.clone()).or_default() += 1;
                 }
                 let message = row
@@ -978,18 +996,29 @@ pub fn build_per_second_stats(
     paths: &DataPaths,
     run_id: &str,
 ) -> BTreeMap<u64, PerSecondSampleStats> {
+    build_per_second_stats_in_range(paths, run_id, None)
+}
+
+/// Range-bounded variant of [`build_per_second_stats`] that uses `idx_samples_end`
+/// to scan only `[min_sec, max_sec]` (matching the active `RingSlot` window).
+#[must_use]
+pub fn build_per_second_stats_in_range(
+    paths: &DataPaths,
+    run_id: &str,
+    range_sec: Option<(u64, u64)>,
+) -> BTreeMap<u64, PerSecondSampleStats> {
     let mut per_sec: BTreeMap<u64, SecAcc> = BTreeMap::new();
+    let bounds_ms = range_sec.map(|(lo, hi)| {
+        (
+            i64::try_from(lo.saturating_mul(1000)).unwrap_or(0),
+            i64::try_from(hi.saturating_mul(1000).saturating_add(999)).unwrap_or(i64::MAX),
+        )
+    });
     for worker in paths.worker_indexes(run_id) {
         let Ok(Some(conn)) = open_existing_worker(paths, run_id, worker, true) else {
             continue;
         };
-        let Ok(mut stmt) = conn.prepare(
-            "SELECT end_unix_ms, latency_us, success, expected, error_class
-             FROM samples WHERE warmup = 0",
-        ) else {
-            continue;
-        };
-        let Ok(rows) = stmt.query_map([], |row| {
+        let row_mapper = |row: &rusqlite::Row<'_>| {
             Ok((
                 row.get::<_, i64>(0)?,
                 row.get::<_, i64>(1)?,
@@ -997,14 +1026,17 @@ pub fn build_per_second_stats(
                 row.get::<_, i64>(3)? != 0,
                 row.get::<_, Option<String>>(4)?,
             ))
-        }) else {
-            continue;
         };
-        for row in rows.flatten() {
+        let mut record_row = |row: (i64, i64, bool, bool, Option<String>)| {
             let (end_unix_ms, latency_us, success, expected, error_class) = row;
             let sec = u64::try_from((end_unix_ms / 1000).max(0)).unwrap_or(0);
             if sec == 0 {
-                continue;
+                return;
+            }
+            if let Some((lo, hi)) = range_sec
+                && (sec < lo || sec > hi)
+            {
+                return;
             }
             if !per_sec.contains_key(&sec)
                 && let Ok(acc) = SecAcc::new()
@@ -1022,6 +1054,34 @@ pub fn build_per_second_stats(
                     let class = error_class.unwrap_or_else(|| "unknown".into());
                     *acc.error_classes.entry(class).or_default() += 1;
                 }
+            }
+        };
+        if let Some((min_ms, max_ms)) = bounds_ms {
+            let Ok(mut stmt) = conn.prepare(
+                "SELECT end_unix_ms, latency_us, success, expected, error_class
+                 FROM samples
+                 WHERE end_unix_ms >= ?1 AND end_unix_ms <= ?2 AND warmup = 0",
+            ) else {
+                continue;
+            };
+            let Ok(rows) = stmt.query_map(rusqlite::params![min_ms, max_ms], row_mapper) else {
+                continue;
+            };
+            for row in rows.flatten() {
+                record_row(row);
+            }
+        } else {
+            let Ok(mut stmt) = conn.prepare(
+                "SELECT end_unix_ms, latency_us, success, expected, error_class
+                 FROM samples WHERE warmup = 0",
+            ) else {
+                continue;
+            };
+            let Ok(rows) = stmt.query_map([], row_mapper) else {
+                continue;
+            };
+            for row in rows.flatten() {
+                record_row(row);
             }
         }
     }
@@ -1170,4 +1230,58 @@ fn round3(v: f64) -> f64 {
 
 fn round4(v: f64) -> f64 {
     (v * 10000.0).round() / 10000.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{Sample, insert_samples, open_worker_connection};
+
+    #[test]
+    fn per_second_range_excludes_out_of_window_seconds() {
+        let dir = std::env::temp_dir().join(format!(
+            "x-loadgen-bd-range-{}-{}",
+            std::process::id(),
+            crate::engine::unix_now_ms()
+        ));
+        let paths = DataPaths::new(&dir);
+        let run_id = "run-range";
+        let conn = open_worker_connection(&paths, run_id, 0).expect("open w00");
+        let make = |sec: i64, lat: i64| Sample {
+            start_unix_ms: sec * 1000,
+            end_unix_ms: sec * 1000 + 50,
+            latency_us: lat,
+            protocol: "http".into(),
+            product_id: "p1".into(),
+            http_status: Some(200),
+            success: true,
+            ..Sample::default()
+        };
+        insert_samples(
+            &conn,
+            &[make(100, 1_000), make(5_000, 2_000), make(5_001, 4_000)],
+        )
+        .expect("insert");
+        drop(conn);
+
+        let bounded = build_per_second_stats_in_range(&paths, run_id, Some((5_000, 5_001)));
+        assert_eq!(bounded.len(), 2);
+        assert!(!bounded.contains_key(&100));
+        assert!(bounded.contains_key(&5_000));
+        assert!(bounded.contains_key(&5_001));
+
+        let ctx = BreakdownContext {
+            effective_elapsed_secs: Some(10.0),
+            apdex_satisfied_ms: 500.0,
+            snapshot_redacted: &Value::Null,
+            per_sec_range: Some((5_000, 5_001)),
+        };
+        let bd = build_breakdown(&paths, run_id, &[], &ctx).expect("breakdown");
+        // Overall breakdown still counts all 3 samples while per_second stays bounded.
+        assert_eq!(bd.breakdown_json["samples"].as_u64(), Some(3));
+        assert_eq!(bd.per_second.len(), 2);
+        assert!(!bd.per_second.contains_key(&100));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
