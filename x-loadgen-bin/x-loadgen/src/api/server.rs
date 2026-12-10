@@ -296,7 +296,7 @@ pub async fn run(args: ServeArgs) -> Result<()> {
         &prepared.state.paths,
         crate::log::serve_prefix(),
         log_settings.rotate_hours,
-        log_settings.retain_days,
+        log_settings.retain_hours,
     )?;
     let janitor_paths = prepared.state.paths.clone();
     tokio::spawn(async move {
@@ -353,6 +353,16 @@ pub fn prepare(args: ServeArgs) -> Result<PreparedServer> {
     let paths = DataPaths::new(args.data_dir);
     require_writable_data_dir(&paths)?;
     let conn = open_central(&paths)?;
+    if args.log_rotate_hours.is_some() || args.log_retain_hours.is_some() {
+        let mut log_settings = crate::db::load_log_settings(&conn);
+        if let Some(h) = args.log_rotate_hours {
+            log_settings.rotate_hours = h;
+        }
+        if let Some(h) = args.log_retain_hours {
+            log_settings.retain_hours = h;
+        }
+        crate::db::save_log_settings(&conn, log_settings)?;
+    }
     if args.no_auth {
         if addr.ip().is_loopback() {
             info!("authentication disabled (--no-auth on loopback)");
@@ -469,10 +479,10 @@ async fn update_log_settings(
             "日志压缩间隔须在 1 到 168 小时之间",
         ));
     }
-    if !(1..=3650).contains(&payload.retain_days) {
+    if !(1..=8760).contains(&payload.retain_hours) {
         return Err(ApiError::bad_request(
             "invalid_input",
-            "日志保留天数须在 1 到 3650 天之间",
+            "日志保留时长须在 1 到 8760 小时之间",
         ));
     }
     let (saved, active_run_ids) = {
@@ -491,10 +501,10 @@ async fn update_log_settings(
                 .collect();
         (saved, active_run_ids)
     };
-    crate::log::update_policy(saved.rotate_hours, saved.retain_days);
+    crate::log::update_policy(saved.rotate_hours, saved.retain_hours);
     let paths = state.paths.clone();
     tokio::task::spawn_blocking(move || {
-        crate::log::sweep_logs(&paths, saved.retain_days, &active_run_ids);
+        crate::log::sweep_logs(&paths, saved.retain_hours, &active_run_ids);
     });
     Ok(Json(saved))
 }

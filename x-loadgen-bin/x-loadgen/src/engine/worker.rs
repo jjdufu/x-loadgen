@@ -69,7 +69,7 @@ pub fn run(mut args: WorkerArgs) -> Result<ExitCode> {
         &paths,
         &log::worker_prefix(&args.run_id, args.worker_index),
         log_settings.rotate_hours,
-        log_settings.retain_days,
+        log_settings.retain_hours,
     )?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

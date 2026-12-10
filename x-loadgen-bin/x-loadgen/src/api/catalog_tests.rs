@@ -55,6 +55,8 @@ fn serve_args(dir: &std::path::Path, no_auth: bool, max_qps: Option<u64>) -> Ser
         max_qps,
         max_concurrency: None,
         probe_history: crate::db::probes::DEFAULT_PROBE_HISTORY,
+        log_rotate_hours: None,
+        log_retain_hours: None,
     }
 }
 

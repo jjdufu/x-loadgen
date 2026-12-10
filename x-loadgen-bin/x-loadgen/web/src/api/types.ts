@@ -25,7 +25,7 @@ export interface MetaResponse {
 
 export interface LogSettings {
   rotate_hours: number;
-  retain_days: number;
+  retain_hours: number;
 }
 
 export interface KeyValueRow {

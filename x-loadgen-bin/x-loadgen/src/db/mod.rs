@@ -33,27 +33,27 @@ use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 /// Default log rotation interval in hours.
-pub const DEFAULT_LOG_ROTATE_HOURS: u64 = 3;
-/// Default compressed log retention period in days.
-pub const DEFAULT_LOG_RETAIN_DAYS: u64 = 15;
+pub const DEFAULT_LOG_ROTATE_HOURS: u64 = 1;
+/// Default compressed log retention period in hours.
+pub const DEFAULT_LOG_RETAIN_HOURS: u64 = 3;
 
 const META_LOG_ROTATE_HOURS: &str = "log_rotate_hours";
-const META_LOG_RETAIN_DAYS: &str = "log_retain_days";
+const META_LOG_RETAIN_HOURS: &str = "log_retain_hours";
 
 /// Process log rotation and archive retention settings stored in central `meta`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LogSettings {
     /// Rotation & gzip compression interval in hours (`1..=168`).
     pub rotate_hours: u64,
-    /// Compressed archive retention period in days (`1..=3650`).
-    pub retain_days: u64,
+    /// Compressed archive retention period in hours (`1..=8760`).
+    pub retain_hours: u64,
 }
 
 impl Default for LogSettings {
     fn default() -> Self {
         Self {
             rotate_hours: DEFAULT_LOG_ROTATE_HOURS,
-            retain_days: DEFAULT_LOG_RETAIN_DAYS,
+            retain_hours: DEFAULT_LOG_RETAIN_HOURS,
         }
     }
 }
@@ -64,12 +64,12 @@ pub fn load_log_settings(conn: &Connection) -> LogSettings {
     let rotate_hours = read_meta_u64(conn, META_LOG_ROTATE_HOURS)
         .filter(|v| (1..=168).contains(v))
         .unwrap_or(DEFAULT_LOG_ROTATE_HOURS);
-    let retain_days = read_meta_u64(conn, META_LOG_RETAIN_DAYS)
-        .filter(|v| (1..=3650).contains(v))
-        .unwrap_or(DEFAULT_LOG_RETAIN_DAYS);
+    let retain_hours = read_meta_u64(conn, META_LOG_RETAIN_HOURS)
+        .filter(|v| (1..=8760).contains(v))
+        .unwrap_or(DEFAULT_LOG_RETAIN_HOURS);
     LogSettings {
         rotate_hours,
-        retain_days,
+        retain_hours,
     }
 }
 
@@ -82,8 +82,8 @@ pub fn save_log_settings(conn: &Connection, settings: LogSettings) -> Result<Log
     if !(1..=168).contains(&settings.rotate_hours) {
         bail!("rotate_hours must be between 1 and 168");
     }
-    if !(1..=3650).contains(&settings.retain_days) {
-        bail!("retain_days must be between 1 and 3650");
+    if !(1..=8760).contains(&settings.retain_hours) {
+        bail!("retain_hours must be between 1 and 8760");
     }
     conn.execute(
         "INSERT INTO meta (key, value) VALUES (?1, ?2)
@@ -94,9 +94,9 @@ pub fn save_log_settings(conn: &Connection, settings: LogSettings) -> Result<Log
     conn.execute(
         "INSERT INTO meta (key, value) VALUES (?1, ?2)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        params![META_LOG_RETAIN_DAYS, settings.retain_days.to_string()],
+        params![META_LOG_RETAIN_HOURS, settings.retain_hours.to_string()],
     )
-    .context("save log_retain_days")?;
+    .context("save log_retain_hours")?;
     Ok(settings)
 }
 

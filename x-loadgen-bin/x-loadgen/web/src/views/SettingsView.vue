@@ -208,24 +208,24 @@
               :model-value="String(logRotateHours)"
               type="number"
               mono
-              placeholder="3"
+              placeholder="1"
               @update:model-value="(v) => (logRotateHours = Number(v))"
             />
           </div>
           <div class="space-y-1.5">
             <label
-              for="log-retain-days"
+              for="log-retain-hours"
               class="block text-xs font-medium text-muted-foreground"
             >
-              保留天数
+              保留时长 (小时)
             </label>
             <UiInput
-              id="log-retain-days"
-              :model-value="String(logRetainDays)"
+              id="log-retain-hours"
+              :model-value="String(logRetainHours)"
               type="number"
               mono
-              placeholder="15"
-              @update:model-value="(v) => (logRetainDays = Number(v))"
+              placeholder="3"
+              @update:model-value="(v) => (logRetainHours = Number(v))"
             />
           </div>
         </form>
@@ -527,8 +527,8 @@ const showNew = ref(false);
 const saving = ref(false);
 const errorField = ref<"old" | "new" | "confirm" | null>(null);
 const errorMessage = ref("");
-const logRotateHours = ref(3);
-const logRetainDays = ref(15);
+const logRotateHours = ref(1);
+const logRetainHours = ref(3);
 const logSaving = ref(false);
 
 function clearFieldError(field: "old" | "new" | "confirm"): void {
@@ -607,7 +607,7 @@ onMounted(async () => {
   try {
     const logSettings = await api.getLogSettings();
     logRotateHours.value = logSettings.rotate_hours;
-    logRetainDays.value = logSettings.retain_days;
+    logRetainHours.value = logSettings.retain_hours;
   } catch {
     // Keep defaults if settings fetch fails
   }
@@ -615,23 +615,23 @@ onMounted(async () => {
 
 async function saveLogPolicy(): Promise<void> {
   const rotate = Math.trunc(Number(logRotateHours.value));
-  const retain = Math.trunc(Number(logRetainDays.value));
+  const retain = Math.trunc(Number(logRetainHours.value));
   if (!Number.isFinite(rotate) || rotate < 1 || rotate > 168) {
     toast.error("压缩间隔须在 1 到 168 小时之间");
     return;
   }
-  if (!Number.isFinite(retain) || retain < 1 || retain > 3650) {
-    toast.error("保留天数须在 1 到 3650 天之间");
+  if (!Number.isFinite(retain) || retain < 1 || retain > 8760) {
+    toast.error("保留时长须在 1 到 8760 小时之间");
     return;
   }
   logSaving.value = true;
   try {
     const saved = await api.updateLogSettings({
       rotate_hours: rotate,
-      retain_days: retain,
+      retain_hours: retain,
     });
     logRotateHours.value = saved.rotate_hours;
-    logRetainDays.value = saved.retain_days;
+    logRetainHours.value = saved.retain_hours;
     toast.success("日志策略已保存");
   } catch {
     toast.error("保存失败");

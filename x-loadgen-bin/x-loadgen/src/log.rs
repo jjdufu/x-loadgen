@@ -18,7 +18,7 @@ use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt;
 use tracing_subscriber::prelude::*;
 
-use crate::db::{DEFAULT_LOG_RETAIN_DAYS, DEFAULT_LOG_ROTATE_HOURS, DataPaths};
+use crate::db::{DEFAULT_LOG_RETAIN_HOURS, DEFAULT_LOG_ROTATE_HOURS, DataPaths};
 
 const LOG_BUF_BYTES: usize = 64 * 1024;
 const COPY_BUF_BYTES: usize = 64 * 1024;
@@ -30,14 +30,14 @@ const BATCH_ROTATE_CHECK_LIMIT: usize = 256;
 #[derive(Debug)]
 struct LogPolicyState {
     rotate_secs: AtomicU64,
-    retain_days: AtomicU64,
+    retain_hours: AtomicU64,
 }
 
 impl LogPolicyState {
-    fn new(rotate_secs: u64, retain_days: u64) -> Self {
+    fn new(rotate_secs: u64, retain_hours: u64) -> Self {
         Self {
             rotate_secs: AtomicU64::new(rotate_secs.max(1)),
-            retain_days: AtomicU64::new(retain_days.max(1)),
+            retain_hours: AtomicU64::new(retain_hours.max(1)),
         }
     }
 
@@ -45,15 +45,15 @@ impl LogPolicyState {
         Duration::from_secs(self.rotate_secs.load(Ordering::Relaxed).max(1))
     }
 
-    fn retain_days(&self) -> u64 {
-        self.retain_days.load(Ordering::Relaxed).max(1)
+    fn retain_hours(&self) -> u64 {
+        self.retain_hours.load(Ordering::Relaxed).max(1)
     }
 
-    fn update_hours_days(&self, rotate_hours: u64, retain_days: u64) {
+    fn update_hours(&self, rotate_hours: u64, retain_hours: u64) {
         let secs = rotate_hours.max(1).saturating_mul(SECS_PER_HOUR);
         self.rotate_secs.store(secs, Ordering::Relaxed);
-        self.retain_days
-            .store(retain_days.max(1), Ordering::Relaxed);
+        self.retain_hours
+            .store(retain_hours.max(1), Ordering::Relaxed);
     }
 }
 
@@ -124,7 +124,7 @@ impl Write for ChannelWriter {
     }
 }
 
-/// Start a rotating+gzip file appender and a tracing subscriber with default policy (`3h` / `15d`).
+/// Start a rotating+gzip file appender and a tracing subscriber with default policy (`1h` / `3h`).
 ///
 /// # Errors
 ///
@@ -134,11 +134,11 @@ pub fn init(paths: &DataPaths, prefix: &str) -> Result<LogGuard> {
         paths,
         prefix,
         DEFAULT_LOG_ROTATE_HOURS,
-        DEFAULT_LOG_RETAIN_DAYS,
+        DEFAULT_LOG_RETAIN_HOURS,
     )
 }
 
-/// Start a rotating+gzip file appender and a tracing subscriber with explicit hours/days policy.
+/// Start a rotating+gzip file appender and a tracing subscriber with explicit hours policy.
 ///
 /// # Errors
 ///
@@ -147,17 +147,17 @@ pub fn init_with_policy(
     paths: &DataPaths,
     prefix: &str,
     rotate_hours: u64,
-    retain_days: u64,
+    retain_hours: u64,
 ) -> Result<LogGuard> {
     let rotate_secs = rotate_hours.max(1).saturating_mul(SECS_PER_HOUR);
-    init_with_interval_secs(paths, prefix, rotate_secs, retain_days, true)
+    init_with_interval_secs(paths, prefix, rotate_secs, retain_hours, true)
 }
 
 fn init_with_interval_secs(
     paths: &DataPaths,
     prefix: &str,
     rotate_secs: u64,
-    retain_days: u64,
+    retain_hours: u64,
     install_subscriber: bool,
 ) -> Result<LogGuard> {
     let dir = paths.logs_dir();
@@ -170,7 +170,7 @@ fn init_with_interval_secs(
         .with_context(|| format!("open log file {}", active_path.display()))?;
     let has_initial_data = file.metadata().is_ok_and(|m| m.len() > 0);
 
-    let policy = Arc::new(LogPolicyState::new(rotate_secs, retain_days));
+    let policy = Arc::new(LogPolicyState::new(rotate_secs, retain_hours));
     let (compress_tx, compress_rx) = mpsc::channel::<CompressCmd>();
     let compress_dir = dir.clone();
     let compress_prefix = prefix.to_string();
@@ -240,13 +240,13 @@ fn init_with_interval_secs(
     })
 }
 
-/// Dynamically update the active process's log rotation interval and retention days.
-pub fn update_policy(rotate_hours: u64, retain_days: u64) {
+/// Dynamically update the active process's log rotation interval and retention hours.
+pub fn update_policy(rotate_hours: u64, retain_hours: u64) {
     let slot = active_control_slot()
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     if let Some(ctrl) = slot.as_ref() {
-        ctrl.policy.update_hours_days(rotate_hours, retain_days);
+        ctrl.policy.update_hours(rotate_hours, retain_hours);
         let _ = ctrl.tx.send(WriterCmd::PolicyUpdated);
     }
 }
@@ -255,10 +255,10 @@ pub fn update_policy(rotate_hours: u64, retain_days: u64) {
 /// - Remove leftover `.gz.tmp` files.
 /// - Compress finished worker logs (`run-<id>-wNN.spawn.log` and `run-<id>-wNN.log`)
 ///   for runs NOT in `active_run_ids`.
-/// - Remove `*.log.gz` archives older than `retain_days`.
+/// - Remove `*.log.gz` archives older than `retain_hours`.
 pub fn sweep_logs<S: std::hash::BuildHasher>(
     paths: &DataPaths,
-    retain_days: u64,
+    retain_hours: u64,
     active_run_ids: &HashSet<String, S>,
 ) {
     let logs_dir = paths.logs_dir();
@@ -284,7 +284,7 @@ pub fn sweep_logs<S: std::hash::BuildHasher>(
             let _ = compress_file_to_gz(&path);
         }
     }
-    cleanup_expired_gz_all(&logs_dir, retain_days);
+    cleanup_expired_gz_all(&logs_dir, retain_hours);
 }
 
 /// Log file prefix for a worker process (`run-<id>-wNN`).
@@ -448,15 +448,15 @@ fn run_compress_worker(
     rx: &Receiver<CompressCmd>,
 ) {
     recover_prefix_archives(logs_dir, prefix);
-    cleanup_expired_gz_prefix(logs_dir, prefix, policy.retain_days());
+    cleanup_expired_gz_prefix(logs_dir, prefix, policy.retain_hours());
     while let Ok(cmd) = rx.recv() {
         match cmd {
             CompressCmd::Archive(path) => {
                 let _ = compress_file_to_gz(&path);
-                cleanup_expired_gz_prefix(logs_dir, prefix, policy.retain_days());
+                cleanup_expired_gz_prefix(logs_dir, prefix, policy.retain_hours());
             }
             CompressCmd::Sweep => {
-                cleanup_expired_gz_prefix(logs_dir, prefix, policy.retain_days());
+                cleanup_expired_gz_prefix(logs_dir, prefix, policy.retain_hours());
             }
             CompressCmd::Shutdown => break,
         }
@@ -490,22 +490,22 @@ fn recover_prefix_archives(logs_dir: &Path, prefix: &str) {
     }
 }
 
-fn cleanup_expired_gz_prefix(logs_dir: &Path, prefix: &str, retain_days: u64) {
+fn cleanup_expired_gz_prefix(logs_dir: &Path, prefix: &str, retain_hours: u64) {
     let dot_prefix = format!("{prefix}.");
-    cleanup_expired_gz_matching(logs_dir, retain_days, |name| {
+    cleanup_expired_gz_matching(logs_dir, retain_hours, |name| {
         name.starts_with(&dot_prefix) && name.ends_with(".log.gz")
     });
 }
 
-fn cleanup_expired_gz_all(logs_dir: &Path, retain_days: u64) {
-    cleanup_expired_gz_matching(logs_dir, retain_days, |name| name.ends_with(".log.gz"));
+fn cleanup_expired_gz_all(logs_dir: &Path, retain_hours: u64) {
+    cleanup_expired_gz_matching(logs_dir, retain_hours, |name| name.ends_with(".log.gz"));
 }
 
-fn cleanup_expired_gz_matching<F>(logs_dir: &Path, retain_days: u64, predicate: F)
+fn cleanup_expired_gz_matching<F>(logs_dir: &Path, retain_hours: u64, predicate: F)
 where
     F: Fn(&str) -> bool,
 {
-    let cutoff_secs = retain_days.max(1).saturating_mul(SECS_PER_DAY);
+    let cutoff_secs = retain_hours.max(1).saturating_mul(SECS_PER_HOUR);
     let Some(cutoff) = SystemTime::now().checked_sub(Duration::from_secs(cutoff_secs)) else {
         return;
     };

@@ -43,7 +43,7 @@ pub fn sweep(paths: &DataPaths) -> Result<()> {
         })
         .map(|r| r.id.clone())
         .collect();
-    crate::log::sweep_logs(paths, log_settings.retain_days, &active_run_ids);
+    crate::log::sweep_logs(paths, log_settings.retain_hours, &active_run_ids);
     for run in runs {
         if active_run_ids.contains(&run.id) {
             continue;

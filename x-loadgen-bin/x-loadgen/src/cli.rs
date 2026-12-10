@@ -40,6 +40,12 @@ pub enum Command {
         /// Number of single probes kept in the probe history; 0 keeps none.
         #[arg(long, env = "X_LOADGEN_PROBE_HISTORY", default_value_t = crate::db::probes::DEFAULT_PROBE_HISTORY)]
         probe_history: usize,
+        /// Process log rotation & gzip compression interval in hours (1..=168). Empty preserves stored setting.
+        #[arg(long, env = "X_LOADGEN_LOG_ROTATE_HOURS", default_value = "")]
+        log_rotate_hours: OptionalCap,
+        /// Compressed process log retention in hours (1..=8760). Empty preserves stored setting.
+        #[arg(long, env = "X_LOADGEN_LOG_RETAIN_HOURS", default_value = "")]
+        log_retain_hours: OptionalCap,
     },
     /// Regenerate the initial admin password file.
     ResetPasswd {
@@ -75,6 +81,10 @@ pub struct ServeArgs {
     pub max_concurrency: Option<u64>,
     /// Number of single probes kept in the probe history.
     pub probe_history: usize,
+    /// Optional startup override for process log rotation interval in hours (`1..=168`).
+    pub log_rotate_hours: Option<u64>,
+    /// Optional startup override for compressed log retention in hours (`1..=8760`).
+    pub log_retain_hours: Option<u64>,
 }
 
 /// Parse process arguments.
@@ -99,6 +109,8 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
             max_qps,
             max_concurrency,
             probe_history,
+            log_rotate_hours,
+            log_retain_hours,
         } => {
             let args = ServeArgs {
                 listen,
@@ -107,6 +119,8 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
                 max_qps: max_qps.0,
                 max_concurrency: max_concurrency.0,
                 probe_history,
+                log_rotate_hours: log_rotate_hours.0,
+                log_retain_hours: log_retain_hours.0,
             };
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -219,6 +233,8 @@ mod tests {
                 max_qps,
                 max_concurrency,
                 probe_history,
+                log_rotate_hours,
+                log_retain_hours,
             } => {
                 assert_eq!(listen, "0.0.0.0:8757");
                 assert_eq!(probe_history, 1000);
@@ -226,6 +242,32 @@ mod tests {
                 assert!(!no_auth);
                 assert!(max_qps.0.is_none());
                 assert!(max_concurrency.0.is_none());
+                assert!(log_rotate_hours.0.is_none());
+                assert!(log_retain_hours.0.is_none());
+            }
+            other => panic!("expected serve, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_serve_log_policy_flags() {
+        let cli = Cli::try_parse_from([
+            "x-loadgen",
+            "serve",
+            "--log-rotate-hours",
+            "1",
+            "--log-retain-hours",
+            "3",
+        ])
+        .expect("parse serve log flags");
+        match cli.command {
+            Command::Serve {
+                log_rotate_hours,
+                log_retain_hours,
+                ..
+            } => {
+                assert_eq!(log_rotate_hours.0, Some(1));
+                assert_eq!(log_retain_hours.0, Some(3));
             }
             other => panic!("expected serve, got {other:?}"),
         }

@@ -48,6 +48,8 @@ fn serve_args(dir: &Path, max_qps: Option<u64>) -> ServeArgs {
         max_qps,
         max_concurrency: None,
         probe_history: crate::db::probes::DEFAULT_PROBE_HISTORY,
+        log_rotate_hours: None,
+        log_retain_hours: None,
     }
 }
 
