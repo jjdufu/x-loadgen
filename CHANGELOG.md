@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.8.7](https://github.com/jjdufu/x-loadgen/compare/v0.8.6...v0.8.7) (2026-12-10)
+
+### Features
+
+* **log:** 支持小时级日志保留(默认3h)、1h 压缩轮转与环境变量配置 ([781b8ce](https://github.com/jjdufu/x-loadgen/commit/781b8ce24d3fa77f96361fa817e6729b624d0f33))
+
 ## [0.8.6](https://github.com/jjdufu/x-loadgen/compare/v0.8.5...v0.8.6) (2026-12-07)
 
 ### Performance Improvements
