@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.8.8](https://github.com/jjdufu/x-loadgen/compare/v0.8.7...v0.8.8) (2026-12-12)
+
+### Features
+
+* **engine,db,api,web:** 优化 Token 软过期抖动刷新并支持压测请求载荷池 payload_pool ([16aed72](https://github.com/jjdufu/x-loadgen/commit/16aed721605d746ff7fd6ab89885101499de87d4))
+
 ## [0.8.7](https://github.com/jjdufu/x-loadgen/compare/v0.8.6...v0.8.7) (2026-12-10)
 
 ### Features
