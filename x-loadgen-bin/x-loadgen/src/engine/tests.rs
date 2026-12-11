@@ -408,9 +408,11 @@ async fn token_broker_single_flights_and_backs_off_after_failure() {
             async move {
                 let n = attempts_cb.fetch_add(1, Ordering::SeqCst) + 1;
                 tokio::time::sleep(Duration::from_millis(30)).await;
+                let now = Instant::now();
                 Ok(CachedToken {
                     value: format!("tok-{n}"),
-                    expires_at: Instant::now() + Duration::from_secs(60),
+                    refresh_at: now + Duration::from_secs(60),
+                    hard_expires_at: now + Duration::from_secs(120),
                 })
             }
         }),
@@ -426,13 +428,13 @@ async fn token_broker_single_flights_and_backs_off_after_failure() {
         assert_eq!(join.await.expect("join").expect("token"), "tok-1");
     }
     assert_eq!(
-        broker.refresh_count().await,
+        broker.refresh_count(),
         1,
         "concurrent get must single-flight"
     );
-    broker.invalidate("tok-other").await;
+    broker.invalidate("tok-other");
     assert_eq!(broker.get().await.expect("cached"), "tok-1");
-    broker.invalidate("tok-1").await;
+    broker.invalidate("tok-1");
     assert_eq!(broker.get().await.expect("refreshed"), "tok-2");
 
     let failing = TokenBroker::with_backoff(
@@ -442,13 +444,13 @@ async fn token_broker_single_flights_and_backs_off_after_failure() {
     assert!(failing.get().await.is_err());
     assert!(failing.get().await.is_err());
     assert_eq!(
-        failing.refresh_count().await,
+        failing.refresh_count(),
         1,
         "a get inside the backoff window must not call refresh again"
     );
     tokio::time::sleep(Duration::from_millis(60)).await;
     assert!(failing.get().await.is_err());
-    assert_eq!(failing.refresh_count().await, 2);
+    assert_eq!(failing.refresh_count(), 2);
 }
 
 #[test]
@@ -599,4 +601,537 @@ async fn joinset_reaps_completed_tasks_when_below_concurrency_cap() {
         "JoinSet retained completed task cells: peak_task_set_len={peak_cells} (peak_in_flight={})",
         snapshot.peak_in_flight
     );
+}
+
+#[test]
+fn compute_token_windows_respects_jitter_bounds_zero_skew_and_short_ttl() {
+    use super::mazbri::compute_token_windows;
+    use std::collections::BTreeSet;
+
+    // skew = 60s on 1800s JWT -> jitter in [0, 60s], refresh_after in [28m, 29m], hard = 1795s.
+    let mut seen = BTreeSet::new();
+    for _ in 0..32 {
+        let (refresh, hard) = compute_token_windows(1800, Duration::from_secs(60));
+        assert!(refresh >= Duration::from_mins(28) && refresh <= Duration::from_mins(29));
+        assert_eq!(hard, Duration::from_secs(1795));
+        seen.insert(refresh);
+    }
+    assert!(seen.len() > 1, "expected randomized refresh jitter");
+
+    // Small skew (< 30s) caps jitter by skew.
+    for _ in 0..32 {
+        let (refresh, hard) = compute_token_windows(1800, Duration::from_secs(10));
+        assert!(refresh >= Duration::from_secs(1780) && refresh <= Duration::from_secs(1790));
+        assert_eq!(hard, Duration::from_secs(1795));
+    }
+
+    // skew = 0 -> zero jitter.
+    for _ in 0..8 {
+        let (refresh, hard) = compute_token_windows(1800, Duration::ZERO);
+        assert_eq!(refresh, Duration::from_mins(30));
+        assert_eq!(hard, Duration::from_mins(30));
+    }
+
+    // Short-lived token (expires_in <= skew) stays clamped at >= 1s without underflow.
+    for _ in 0..8 {
+        let (refresh, hard) = compute_token_windows(10, Duration::from_secs(30));
+        assert_eq!(refresh, Duration::from_secs(1));
+        assert_eq!(hard, Duration::from_secs(5));
+    }
+}
+
+#[tokio::test]
+async fn token_refresher_retries_503_once_and_does_not_retry_401() {
+    use super::mazbri::token_refresher;
+    use axum::{Router, http::StatusCode, routing::post};
+
+    let hits_503 = Arc::new(AtomicUsize::new(0));
+    let hits_503_srv = Arc::clone(&hits_503);
+    let hits_401 = Arc::new(AtomicUsize::new(0));
+    let hits_401_srv = Arc::clone(&hits_401);
+
+    let app = Router::new()
+        .route(
+            "/retry-503",
+            post(move || {
+                let hits = Arc::clone(&hits_503_srv);
+                async move {
+                    let n = hits.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        (StatusCode::SERVICE_UNAVAILABLE, r#"{"error":"busy"}"#)
+                    } else {
+                        (
+                            StatusCode::OK,
+                            r#"{"success":true,"access_token":"tok-ok","expires_in":1800}"#,
+                        )
+                    }
+                }
+            }),
+        )
+        .route(
+            "/fail-401",
+            post(move || {
+                let hits = Arc::clone(&hits_401_srv);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::UNAUTHORIZED, r#"{"error":"bad key"}"#)
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = reqwest::Client::new();
+    let broker_503 = TokenBroker::new(token_refresher(
+        client.clone(),
+        format!("http://{addr}/retry-503"),
+        "k1".into(),
+        Duration::from_secs(60),
+    ));
+    let tok = broker_503.get().await.expect("503 retry succeeds");
+    assert_eq!(tok, "tok-ok");
+    assert_eq!(hits_503.load(Ordering::SeqCst), 2);
+
+    let broker_401 = TokenBroker::new(token_refresher(
+        client,
+        format!("http://{addr}/fail-401"),
+        "k1".into(),
+        Duration::from_secs(60),
+    ));
+    assert!(broker_401.get().await.is_err());
+    assert_eq!(
+        hits_401.load(Ordering::SeqCst),
+        1,
+        "401 must not be retried"
+    );
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn token_broker_soft_expiry_is_nonblocking_resilient_and_generation_guarded() {
+    use tokio::sync::Notify;
+
+    // 1. Soft-expiry concurrent callers do not block while refresher runs; transient failure
+    //    preserves the still-valid token instead of clearing cache.
+    let step = Arc::new(AtomicUsize::new(0));
+    let refresh_started = Arc::new(Notify::new());
+    let release_refresh = Arc::new(Notify::new());
+
+    let step_cb = Arc::clone(&step);
+    let started_cb = Arc::clone(&refresh_started);
+    let release_cb = Arc::clone(&release_refresh);
+    let broker = Arc::new(TokenBroker::with_backoff(
+        box_refresh(move || {
+            let step = Arc::clone(&step_cb);
+            let started = Arc::clone(&started_cb);
+            let release = Arc::clone(&release_cb);
+            async move {
+                let n = step.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    let now = Instant::now();
+                    Ok(CachedToken {
+                        value: "tok-v1".into(),
+                        // Already soft-expired, still well within hard expiry.
+                        refresh_at: now,
+                        hard_expires_at: now + Duration::from_secs(60),
+                    })
+                } else {
+                    started.notify_one();
+                    release.notified().await;
+                    Err(TokenError("transient 503".into()))
+                }
+            }
+        }),
+        Duration::from_millis(50),
+    ));
+
+    assert_eq!(broker.get().await.expect("initial token"), "tok-v1");
+
+    // Trigger soft refresh in background.
+    let b_ref = Arc::clone(&broker);
+    let soft_refresher = tokio::spawn(async move { b_ref.get().await });
+    refresh_started.notified().await;
+
+    // Concurrent caller must immediately receive tok-v1 without blocking on the in-flight refresh.
+    let t0 = Instant::now();
+    assert_eq!(broker.get().await.expect("non-blocking reuse"), "tok-v1");
+    assert!(t0.elapsed() < Duration::from_millis(20));
+
+    // Fail the soft refresh; old token remains usable.
+    release_refresh.notify_one();
+    assert_eq!(
+        soft_refresher
+            .await
+            .expect("join")
+            .expect("fallback to still-valid token"),
+        "tok-v1"
+    );
+    assert_eq!(
+        broker.get().await.expect("still cached during backoff"),
+        "tok-v1"
+    );
+
+    // 2. Generation guard: invalidate() during in-flight soft refresh prevents stale overwrite.
+    let gen_step = Arc::new(AtomicUsize::new(0));
+    let gen_started = Arc::new(Notify::new());
+    let gen_release = Arc::new(Notify::new());
+
+    let gen_step_cb = Arc::clone(&gen_step);
+    let gen_started_cb = Arc::clone(&gen_started);
+    let gen_release_cb = Arc::clone(&gen_release);
+    let gen_broker = Arc::new(TokenBroker::new(box_refresh(move || {
+        let step = Arc::clone(&gen_step_cb);
+        let started = Arc::clone(&gen_started_cb);
+        let release = Arc::clone(&gen_release_cb);
+        async move {
+            let n = step.fetch_add(1, Ordering::SeqCst);
+            let now = Instant::now();
+            match n {
+                0 => Ok(CachedToken {
+                    value: "tok-old".into(),
+                    refresh_at: now,
+                    hard_expires_at: now + Duration::from_secs(60),
+                }),
+                1 => {
+                    started.notify_one();
+                    release.notified().await;
+                    Ok(CachedToken {
+                        value: "tok-stale-from-soft".into(),
+                        refresh_at: now + Duration::from_secs(60),
+                        hard_expires_at: now + Duration::from_secs(120),
+                    })
+                }
+                _ => Ok(CachedToken {
+                    value: "tok-fresh-after-invalidate".into(),
+                    refresh_at: now + Duration::from_secs(60),
+                    hard_expires_at: now + Duration::from_secs(120),
+                }),
+            }
+        }
+    })));
+
+    assert_eq!(gen_broker.get().await.expect("initial"), "tok-old");
+    let gb = Arc::clone(&gen_broker);
+    let inflight = tokio::spawn(async move { gb.get().await });
+    gen_started.notified().await;
+
+    // 401 arrives while soft refresh is in flight.
+    gen_broker.invalidate("tok-old");
+    gen_release.notify_one();
+    let _ = inflight.await.expect("join");
+
+    // Next get() must NOT see tok-stale-from-soft; it must fetch tok-fresh-after-invalidate.
+    assert_eq!(
+        gen_broker.get().await.expect("post-invalidate fetch"),
+        "tok-fresh-after-invalidate"
+    );
+}
+
+#[test]
+fn payload_pool_validation_enforces_exclusivity_limits_and_size() {
+    use crate::db::workspace::{MAX_PAYLOAD_POOL_BYTES, MAX_PAYLOAD_POOL_ITEMS, PayloadPoolSpec};
+    use std::collections::BTreeMap;
+
+    // Empty pool rejected.
+    let empty = PayloadPoolSpec {
+        selection: "random".into(),
+        rows: Vec::new(),
+        bodies: Vec::new(),
+    };
+    assert!(empty.validate().is_err());
+
+    // Mutually exclusive rows + bodies rejected.
+    let mut r = BTreeMap::new();
+    r.insert("k".into(), "v".into());
+    let both = PayloadPoolSpec {
+        selection: "random".into(),
+        rows: vec![r.clone()],
+        bodies: vec![r#"{"a":1}"#.into()],
+    };
+    assert!(both.validate().is_err());
+
+    // Bad selection rejected.
+    let bad_sel = PayloadPoolSpec {
+        selection: "weighted".into(),
+        rows: vec![r.clone()],
+        bodies: Vec::new(),
+    };
+    assert!(bad_sel.validate().is_err());
+
+    // Over 100 items rejected.
+    let too_many = PayloadPoolSpec {
+        selection: "round_robin".into(),
+        rows: Vec::new(),
+        bodies: (0..=MAX_PAYLOAD_POOL_ITEMS)
+            .map(|i| format!(r#"{{"i":{i}}}"#))
+            .collect(),
+    };
+    assert!(too_many.validate().is_err());
+
+    // Over 512 KiB rejected.
+    let huge = PayloadPoolSpec {
+        selection: "random".into(),
+        rows: Vec::new(),
+        bodies: vec!["x".repeat(MAX_PAYLOAD_POOL_BYTES + 64)],
+    };
+    assert!(huge.validate().is_err());
+
+    // Valid rows and valid bodies pass.
+    let ok_rows = PayloadPoolSpec {
+        selection: "round_robin".into(),
+        rows: vec![r],
+        bodies: Vec::new(),
+    };
+    assert!(ok_rows.validate().is_ok());
+    let ok_bodies = PayloadPoolSpec {
+        selection: "random".into(),
+        rows: Vec::new(),
+        bodies: vec![r#"{"a":1}"#.into(), r#"{"a":2}"#.into()],
+    };
+    assert!(ok_bodies.validate().is_ok());
+}
+
+#[test]
+fn prepared_request_payload_pool_precompiles_static_mazbri_pool_and_round_robins() {
+    use super::transport::{CachedGatewayBody, PreparedPayloadPool, PreparedRequest};
+    use crate::db::workspace::{HttpAuthSpec, PayloadPoolSpec, RequestBodySpec};
+    use crate::expect::TransportExpect;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::atomic::AtomicU64;
+
+    let static_pool = PayloadPoolSpec {
+        selection: "round_robin".into(),
+        rows: Vec::new(),
+        bodies: vec![r#"{"img":"a"}"#.into(), r#"{"img":"b"}"#.into()],
+    };
+    let mut prep_static = PreparedRequest {
+        product_id_template: "30000137".into(),
+        method: reqwest::Method::POST,
+        endpoint_template: "/v1/identity/30000137".into(),
+        params: Vec::new(),
+        headers: Vec::new(),
+        body: RequestBodySpec {
+            content_type: Some("application/json".into()),
+            body: Some("{}".into()),
+            form: Vec::new(),
+        },
+        auth: HttpAuthSpec::none(),
+        variables: BTreeMap::new(),
+        timeout: None,
+        transport: TransportExpect::Ok,
+        checks: Vec::new(),
+        captures: Vec::new(),
+        custom_client: None,
+        mazbri_mode: None,
+        payload_pool: Some(PreparedPayloadPool::from_spec(&static_pool)),
+        rr_counter: AtomicU64::new(0),
+        static_gateway_body: CachedGatewayBody::Dynamic,
+        static_gateway_plaintext: None,
+        static_gateway_plaintext_pool: None,
+    };
+    prep_static.init_mazbri_cache();
+    assert!(prep_static.static_gateway_plaintext.is_none());
+    let precompiled = prep_static
+        .static_gateway_plaintext_pool
+        .as_ref()
+        .expect("static bodies pool precompiled");
+    assert_eq!(precompiled.len(), 2);
+    assert!(String::from_utf8_lossy(&precompiled[0]).contains(r#""img":"a""#));
+    assert!(String::from_utf8_lossy(&precompiled[1]).contains(r#""img":"b""#));
+    assert_eq!(prep_static.draw_pool_slot(), Some(0));
+    assert_eq!(prep_static.draw_pool_slot(), Some(1));
+    assert_eq!(prep_static.draw_pool_slot(), Some(0));
+
+    // Bodies containing runtime tokens (e.g. {{$randomUUID}}) must NOT populate static pool.
+    let dynamic_pool = PayloadPoolSpec {
+        selection: "random".into(),
+        rows: Vec::new(),
+        bodies: vec![
+            r#"{"accessId":"{{$randomUUID}}","k":"1"}"#.into(),
+            r#"{"accessId":"{{$randomUUID}}","k":"2"}"#.into(),
+        ],
+    };
+    prep_static.payload_pool = Some(PreparedPayloadPool::from_spec(&dynamic_pool));
+    prep_static.init_mazbri_cache();
+    assert!(prep_static.static_gateway_plaintext.is_none());
+    assert!(prep_static.static_gateway_plaintext_pool.is_none());
+
+    // Random draw visits both slots across draws.
+    let mut drawn = BTreeSet::new();
+    for _ in 0..32 {
+        if let Some(i) = prep_static.draw_pool_slot() {
+            drawn.insert(i);
+        }
+    }
+    assert_eq!(drawn.len(), 2);
+}
+
+async fn spawn_echo_server() -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    use axum::{Json, Router, routing::post};
+    let app = Router::new().route(
+        "/echo",
+        post(|Json(body): Json<serde_json::Value>| async move { Json(body) }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (addr, srv)
+}
+
+#[tokio::test]
+async fn probe_executes_with_payload_pool_rows() {
+    use crate::capture::Captures;
+    use crate::db::workspace::{
+        AssertionsSpec, HttpAuthSpec, MazbriRequestSpec, PROTOCOL_HTTP, PayloadPoolSpec,
+        RequestBodySpec, TlsSpec,
+    };
+    use crate::engine::snapshot::{ExecutionRequest, ExecutionTarget};
+    use crate::probe::run_probe;
+    use std::collections::BTreeMap;
+
+    let (addr, srv) = spawn_echo_server().await;
+    let mut row0 = BTreeMap::new();
+    row0.insert("plate".into(), "浙A11111".into());
+    row0.insert("vin".into(), "VIN0001".into());
+    let mut row1 = BTreeMap::new();
+    row1.insert("plate".into(), "沪B22222".into());
+    row1.insert("vin".into(), "VIN0002".into());
+
+    let req_rows = ExecutionRequest {
+        id: "r1".into(),
+        name: "rows-probe".into(),
+        protocol: PROTOCOL_HTTP.into(),
+        method: "POST".into(),
+        endpoint: format!("http://{addr}/echo"),
+        params: Vec::new(),
+        headers: Vec::new(),
+        body: RequestBodySpec {
+            content_type: Some("application/json".into()),
+            body: Some(
+                r#"{"accessId":"{{$randomUUID}}","plate":"{{row.plate}}","vin":"{{row.vin}}"}"#
+                    .into(),
+            ),
+            form: Vec::new(),
+        },
+        auth: HttpAuthSpec::none(),
+        mazbri: MazbriRequestSpec::default(),
+        tls: TlsSpec::default(),
+        assertions: AssertionsSpec::default(),
+        captures: Vec::new(),
+        payload_pool: Some(PayloadPoolSpec {
+            selection: "round_robin".into(),
+            rows: vec![row0, row1],
+            bodies: Vec::new(),
+        }),
+        weight: 1,
+        timeout_secs: Some(10),
+        variables: BTreeMap::new(),
+        secret_variables: Vec::new(),
+    };
+    let target_rows = ExecutionTarget {
+        id: "t1".into(),
+        name: "t1".into(),
+        environment_id: None,
+        environment_name: None,
+        gateway_base_url: None,
+        tls: TlsSpec::default(),
+        tenants: Vec::new(),
+        requests: vec![req_rows],
+    };
+    let resp0 = run_probe(target_rows.clone(), 0, false, Arc::new(Captures::new()))
+        .await
+        .expect("probe rows 0");
+    assert!(resp0.transport_ok);
+    assert_eq!(
+        resp0.request_preview.unresolved_variables,
+        Vec::<String>::new()
+    );
+    let body0 = resp0.body_json.expect("json");
+    assert_eq!(body0["plate"], "浙A11111");
+    assert_eq!(body0["vin"], "VIN0001");
+    assert_eq!(body0["accessId"].as_str().map(str::len), Some(36));
+
+    let resp1 = run_probe(target_rows, 1, false, Arc::new(Captures::new()))
+        .await
+        .expect("probe rows 1");
+    let body1 = resp1.body_json.expect("json");
+    assert_eq!(body1["plate"], "沪B22222");
+    assert_eq!(body1["vin"], "VIN0002");
+    srv.abort();
+}
+
+#[tokio::test]
+async fn probe_executes_with_payload_pool_bodies() {
+    use crate::capture::Captures;
+    use crate::db::workspace::{
+        AssertionsSpec, HttpAuthSpec, MazbriRequestSpec, PROTOCOL_HTTP, PayloadPoolSpec,
+        RequestBodySpec, TlsSpec,
+    };
+    use crate::engine::snapshot::{ExecutionRequest, ExecutionTarget};
+    use crate::probe::run_probe;
+    use std::collections::BTreeMap;
+
+    let (addr, srv) = spawn_echo_server().await;
+    let req_bodies = ExecutionRequest {
+        id: "r2".into(),
+        name: "bodies-probe".into(),
+        protocol: PROTOCOL_HTTP.into(),
+        method: "POST".into(),
+        endpoint: format!("http://{addr}/echo"),
+        params: Vec::new(),
+        headers: Vec::new(),
+        body: RequestBodySpec {
+            content_type: Some("application/json".into()),
+            body: Some(r#"{"fallback":true}"#.into()),
+            form: Vec::new(),
+        },
+        auth: HttpAuthSpec::none(),
+        mazbri: MazbriRequestSpec::default(),
+        tls: TlsSpec::default(),
+        assertions: AssertionsSpec::default(),
+        captures: Vec::new(),
+        payload_pool: Some(PayloadPoolSpec {
+            selection: "round_robin".into(),
+            rows: Vec::new(),
+            bodies: vec![
+                r#"{"accessId":"{{$randomUUID}}","sample":1}"#.into(),
+                r#"{"accessId":"{{$randomUUID}}","sample":2}"#.into(),
+            ],
+        }),
+        weight: 1,
+        timeout_secs: Some(10),
+        variables: BTreeMap::new(),
+        secret_variables: Vec::new(),
+    };
+    let target_bodies = ExecutionTarget {
+        id: "t2".into(),
+        name: "t2".into(),
+        environment_id: None,
+        environment_name: None,
+        gateway_base_url: None,
+        tls: TlsSpec::default(),
+        tenants: Vec::new(),
+        requests: vec![req_bodies],
+    };
+    let rb0 = run_probe(target_bodies.clone(), 0, false, Arc::new(Captures::new()))
+        .await
+        .expect("probe bodies 0");
+    assert!(rb0.transport_ok);
+    assert_eq!(rb0.body_json.expect("json")["sample"], 1);
+    let rb1 = run_probe(target_bodies, 1, false, Arc::new(Captures::new()))
+        .await
+        .expect("probe bodies 1");
+    assert_eq!(rb1.body_json.expect("json")["sample"], 2);
+    srv.abort();
 }

@@ -4420,12 +4420,50 @@
             },
             "description": "响应提取变量，见 CaptureSpec"
           },
+          "payload_pool": {
+            "$ref": "#/components/schemas/PayloadPoolSpec",
+            "description": "可选的单接口行级样本池（rows 或 bodies 二选一），每请求原子抽取一条"
+          },
           "weight": {
             "type": "integer",
             "default": 1
           },
           "timeout_secs": {
             "type": "integer"
+          }
+        }
+      },
+      "PayloadPoolSpec": {
+        "type": "object",
+        "description": "单接口轻量行级样本池：每次请求原子抽取一条（rows 与 bodies 互斥，最多 100 条且序列化不超过 512 KiB）。",
+        "properties": {
+          "selection": {
+            "type": "string",
+            "enum": [
+              "random",
+              "round_robin"
+            ],
+            "default": "random",
+            "description": "抽取策略：random（默认）或 round_robin（每接口独立计数轮询）"
+          },
+          "rows": {
+            "type": "array",
+            "maxItems": 100,
+            "items": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            "description": "绑定变量行列表，抽取后以 {{row.<key>}} 注入 body/params/headers"
+          },
+          "bodies": {
+            "type": "array",
+            "maxItems": 100,
+            "items": {
+              "type": "string"
+            },
+            "description": "完整请求体字符串列表，抽取后直接作为本次请求体发送（与 rows 互斥）"
           }
         }
       },

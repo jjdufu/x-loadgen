@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow};
+use rand::RngExt;
 use reqwest::Client;
 use serde_json::Value;
 use x_loadgen_sdk::{
@@ -36,6 +37,8 @@ use crate::vars::{RuntimeVars, render_str};
 const MIN_TOKEN_LIFETIME: Duration = Duration::from_secs(1);
 /// Upper bound on a cached token lifetime (guards `Instant` overflow).
 const MAX_TOKEN_LIFETIME: Duration = Duration::from_hours(24);
+/// Maximum transient retries inside a single token refresh attempt.
+const MAX_TOKEN_REFRESH_RETRIES: usize = 2;
 
 /// Current Unix timestamp in seconds.
 #[must_use]
@@ -96,6 +99,7 @@ impl MazbriTenant {
         req: &PreparedRequest,
         ids: &RequestIds,
         runtime: &RuntimeVars,
+        pool_idx: Option<usize>,
         customer_name: Option<String>,
     ) -> ExecOutcome {
         let token_wait = Instant::now();
@@ -124,14 +128,14 @@ impl MazbriTenant {
         // queueing delay (it is not part of the wire latency itself).
         let pre_send_wait_us = u64::try_from(token_wait.elapsed().as_micros()).unwrap_or(u64::MAX);
         let mut outcome = self
-            .execute_with_token(client, req, &token, ids, runtime, customer_name)
+            .execute_with_token(client, req, &token, ids, runtime, pool_idx, customer_name)
             .await;
         outcome.pre_send_wait_us = pre_send_wait_us;
         outcome.token_wait_us = i64::try_from(pre_send_wait_us).ok();
         outcome
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     async fn execute_with_token(
         &self,
         client: &Client,
@@ -139,30 +143,32 @@ impl MazbriTenant {
         token: &str,
         ids: &RequestIds,
         runtime: &RuntimeVars,
+        pool_idx: Option<usize>,
         customer_name: Option<String>,
     ) -> ExecOutcome {
         let started = unix_now_ms();
         let seal_started = Instant::now();
-        let (request, request_bytes) = match self.build_call(client, req, token, ids, runtime) {
-            Ok(built) => built,
-            // Never reached the wire: latency 0 keeps it out of the histogram.
-            Err((class, message)) => {
-                let mut failed = failed_outcome(
-                    started,
-                    unix_now_ms(),
-                    0,
-                    ids,
-                    Some(class.into()),
-                    Some(message),
-                    None,
-                    customer_name,
-                );
-                failed.protocol = crate::db::workspace::PROTOCOL_MAZBRI.to_string();
-                failed.http_method = Some(req.method.as_str().to_string());
-                failed.crypto_seal_us = Some(elapsed_us(seal_started));
-                return failed;
-            }
-        };
+        let (request, request_bytes) =
+            match self.build_call(client, req, token, ids, runtime, pool_idx) {
+                Ok(built) => built,
+                // Never reached the wire: latency 0 keeps it out of the histogram.
+                Err((class, message)) => {
+                    let mut failed = failed_outcome(
+                        started,
+                        unix_now_ms(),
+                        0,
+                        ids,
+                        Some(class.into()),
+                        Some(message),
+                        None,
+                        customer_name,
+                    );
+                    failed.protocol = crate::db::workspace::PROTOCOL_MAZBRI.to_string();
+                    failed.http_method = Some(req.method.as_str().to_string());
+                    failed.crypto_seal_us = Some(elapsed_us(seal_started));
+                    return failed;
+                }
+            };
         let crypto_seal_us = elapsed_us(seal_started);
         // Start the clock after sealing/signing (client-side CPU work).
         let started = unix_now_ms();
@@ -194,7 +200,7 @@ impl MazbriTenant {
         let ttfb_us = elapsed_us(sent);
         let http_status = response.status().as_u16();
         if http_status == 401 {
-            self.broker.invalidate(token).await;
+            self.broker.invalidate(token);
         }
         let trace_echo = ids.trace_echo(response.headers());
         let request_id = ids
@@ -262,12 +268,18 @@ impl MazbriTenant {
         token: &str,
         ids: &RequestIds,
         runtime: &RuntimeVars,
+        pool_idx: Option<usize>,
     ) -> Result<(reqwest::RequestBuilder, i64), (&'static str, String)> {
         let dynamic_plaintext;
         let plaintext: &[u8] = if let Some(cached) = req.static_gateway_plaintext.as_deref() {
             cached
+        } else if let Some(idx) = pool_idx
+            && let Some(pool) = req.static_gateway_plaintext_pool.as_deref()
+            && let Some(cached) = pool.get(idx)
+        {
+            cached.as_slice()
         } else {
-            let gw_req = build_gateway_request(req, runtime);
+            let gw_req = build_gateway_request(req, runtime, req.pool_body(pool_idx));
             dynamic_plaintext = serde_json::to_vec(&gw_req)
                 .map_err(|error| ("config", format!("gateway request: {error}")))?;
             &dynamic_plaintext
@@ -296,6 +308,7 @@ impl MazbriTenant {
 pub(crate) fn build_gateway_request(
     req: &PreparedRequest,
     runtime: &RuntimeVars,
+    body_override: Option<&str>,
 ) -> GatewayRequest {
     let render_map = |pairs: &[(String, String)]| {
         (!pairs.is_empty()).then(|| {
@@ -311,9 +324,15 @@ pub(crate) fn build_gateway_request(
         })
     };
 
-    let body = match &req.static_gateway_body {
-        CachedGatewayBody::Static(cached) => cached.clone(),
-        CachedGatewayBody::Dynamic => render_gateway_body(&req.body, &req.variables, runtime),
+    let body = if body_override.is_some() {
+        render_gateway_body(&req.body, &req.variables, runtime, body_override)
+    } else {
+        match &req.static_gateway_body {
+            CachedGatewayBody::Static(cached) => cached.clone(),
+            CachedGatewayBody::Dynamic => {
+                render_gateway_body(&req.body, &req.variables, runtime, None)
+            }
+        }
     };
 
     let raw_ep = render_str(&req.endpoint_template, &req.variables, runtime);
@@ -338,21 +357,20 @@ pub(crate) fn render_gateway_body(
     body_spec: &RequestBodySpec,
     variables: &BTreeMap<String, String>,
     runtime: &RuntimeVars,
+    body_override: Option<&str>,
 ) -> Option<Value> {
     let ct = body_spec
         .content_type
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"));
+    let effective_raw = body_override.or(body_spec.body.as_deref());
 
     match ct {
         Some("application/x-www-form-urlencoded") => {
             let active_form = active_kv_pairs(&body_spec.form);
-            if active_form.is_empty() {
-                body_spec
-                    .body
-                    .as_deref()
-                    .map(|raw| Value::String(render_str(raw, variables, runtime)))
+            if body_override.is_some() || active_form.is_empty() {
+                effective_raw.map(|raw| Value::String(render_str(raw, variables, runtime)))
             } else {
                 let encoded = active_form
                     .iter()
@@ -368,20 +386,11 @@ pub(crate) fn render_gateway_body(
                 Some(Value::String(encoded))
             }
         }
-        Some("application/json") | None => {
-            body_spec
-                .body
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .map(|text| {
-                    let rendered = render_str(text, variables, runtime);
-                    serde_json::from_str(&rendered).unwrap_or(Value::String(rendered))
-                })
-        }
-        Some(_) => body_spec
-            .body
-            .as_deref()
-            .map(|text| Value::String(render_str(text, variables, runtime))),
+        Some("application/json") | None => effective_raw.filter(|s| !s.is_empty()).map(|text| {
+            let rendered = render_str(text, variables, runtime);
+            serde_json::from_str(&rendered).unwrap_or(Value::String(rendered))
+        }),
+        Some(_) => effective_raw.map(|text| Value::String(render_str(text, variables, runtime))),
     }
 }
 
@@ -434,34 +443,91 @@ fn judge_decoded(
     }
 }
 
-fn token_refresher(client: Client, url: String, api_key: String, skew: Duration) -> RefreshFn {
+pub(crate) fn compute_token_windows(expires_in: u64, skew: Duration) -> (Duration, Duration) {
+    let base_lifetime = Duration::from_secs(expires_in)
+        .saturating_sub(skew)
+        .clamp(MIN_TOKEN_LIFETIME, MAX_TOKEN_LIFETIME);
+    let max_jitter_ms = if skew.is_zero() {
+        0
+    } else {
+        u64::try_from(
+            base_lifetime
+                .as_millis()
+                .div_euclid(10)
+                .min(skew.as_millis()),
+        )
+        .unwrap_or(u64::MAX)
+    };
+    let jitter = if max_jitter_ms > 0 {
+        Duration::from_millis(rand::rng().random_range(0..=max_jitter_ms))
+    } else {
+        Duration::ZERO
+    };
+    let refresh_after = base_lifetime.saturating_sub(jitter).max(MIN_TOKEN_LIFETIME);
+    let hard_lifetime = Duration::from_secs(expires_in)
+        .saturating_sub(Duration::from_secs(5))
+        .max(refresh_after)
+        .min(MAX_TOKEN_LIFETIME);
+    (refresh_after, hard_lifetime)
+}
+
+fn token_retry_delay(attempt: usize) -> Duration {
+    let (low, high) = if attempt == 0 {
+        (80_u64, 160_u64)
+    } else {
+        (160_u64, 320_u64)
+    };
+    Duration::from_millis(rand::rng().random_range(low..=high))
+}
+
+pub(crate) fn token_refresher(
+    client: Client,
+    url: String,
+    api_key: String,
+    skew: Duration,
+) -> RefreshFn {
     box_refresh(move || {
         let client = client.clone();
         let url = url.clone();
         let body = token_request_body(&api_key);
         async move {
-            let response = client
-                .post(&url)
-                .json(&body)
-                .send()
-                .await
-                .map_err(|error| TokenError(format!("token request failed: {error}")))?;
-            let status = response.status().as_u16();
-            let raw = response
-                .bytes()
-                .await
-                .map_err(|error| TokenError(format!("token response failed: {error}")))?;
-            let issued = parse_token_response(status, &raw)
-                .map_err(|error| TokenError(error.to_string()))?;
-            let lifetime = Duration::from_secs(issued.expires_in)
-                .saturating_sub(skew)
-                .max(MIN_TOKEN_LIFETIME)
-                // A huge `expires_in` would overflow `Instant + Duration` and panic.
-                .min(MAX_TOKEN_LIFETIME);
-            Ok(CachedToken {
-                value: issued.access_token,
-                expires_at: Instant::now() + lifetime,
-            })
+            for attempt in 0..=MAX_TOKEN_REFRESH_RETRIES {
+                let response = match client.post(&url).json(&body).send().await {
+                    Ok(response) => response,
+                    Err(error) => {
+                        if !error.is_timeout() && attempt < MAX_TOKEN_REFRESH_RETRIES {
+                            tokio::time::sleep(token_retry_delay(attempt)).await;
+                            continue;
+                        }
+                        return Err(TokenError(format!("token request failed: {error}")));
+                    }
+                };
+                let status = response.status().as_u16();
+                let raw = match response.bytes().await {
+                    Ok(raw) => raw,
+                    Err(error) => {
+                        if !error.is_timeout() && attempt < MAX_TOKEN_REFRESH_RETRIES {
+                            tokio::time::sleep(token_retry_delay(attempt)).await;
+                            continue;
+                        }
+                        return Err(TokenError(format!("token response failed: {error}")));
+                    }
+                };
+                if status == 503 && attempt < MAX_TOKEN_REFRESH_RETRIES {
+                    tokio::time::sleep(token_retry_delay(attempt)).await;
+                    continue;
+                }
+                let issued = parse_token_response(status, &raw)
+                    .map_err(|error| TokenError(error.to_string()))?;
+                let (refresh_after, hard_lifetime) = compute_token_windows(issued.expires_in, skew);
+                let now = Instant::now();
+                return Ok(CachedToken {
+                    value: issued.access_token,
+                    refresh_at: now + refresh_after,
+                    hard_expires_at: now + hard_lifetime,
+                });
+            }
+            Err(TokenError("token refresh retries exhausted".into()))
         }
     })
 }

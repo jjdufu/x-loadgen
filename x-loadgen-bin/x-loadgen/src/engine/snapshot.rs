@@ -21,7 +21,7 @@ use crate::db::profiles::{LoadConfig, get_load_profile_by_id_or_name};
 use crate::db::runs::CreateRunRequest;
 use crate::db::workspace::{
     AssertionsSpec, HttpAuthSpec, KeyValueRow, MazbriRequestSpec, PROTOCOL_HTTP, PROTOCOL_MAZBRI,
-    RequestBodySpec, TenantSpec, TlsSpec, new_id, non_empty_owned, non_empty_str,
+    PayloadPoolSpec, RequestBodySpec, TenantSpec, TlsSpec, new_id, non_empty_owned, non_empty_str,
     validate_http_url,
 };
 use crate::run_assert::AssertSpec;
@@ -63,6 +63,8 @@ pub struct ExecutionRequest {
     pub assertions: AssertionsSpec,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub captures: Vec<CaptureSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_pool: Option<PayloadPoolSpec>,
     pub weight: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<i64>,
@@ -107,6 +109,7 @@ impl ExecutionRequest {
             tls: self.tls.clone(),
             assertions: self.assertions.clone(),
             captures: self.captures.clone(),
+            payload_pool: self.payload_pool.clone(),
             weight: self.weight.max(1),
             timeout_secs: self.timeout_secs,
         }
@@ -670,6 +673,7 @@ fn build_execution_request(
         tls: norm.tls.clone(),
         assertions: norm.assertions.clone(),
         captures: norm.captures.clone(),
+        payload_pool: norm.payload_pool.clone(),
         weight: norm.weight,
         timeout_secs: norm.timeout_secs,
         variables,
@@ -691,6 +695,9 @@ pub fn validate_compiled_request(
 ) -> Result<(), StoreError> {
     let merged_tls = req.tls.overlay_on(env_tls);
     merged_tls.validate()?;
+    if let Some(pool) = req.payload_pool.as_ref() {
+        pool.validate()?;
+    }
 
     let sample_runtime = RuntimeVars::for_index(0);
     if req.protocol == PROTOCOL_HTTP {

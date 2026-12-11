@@ -73,7 +73,10 @@ pub fn router(state: AppState) -> Router {
             get(list_collections).post(create_collection),
         )
         .route("/api/v1/collections/export", get(export_collections))
-        .route("/api/v1/collections/import", post(import_collections))
+        .route(
+            "/api/v1/collections/import",
+            post(import_collections).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
         .route(
             "/api/v1/collections/{id}",
             get(get_collection)
@@ -82,7 +85,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/api/v1/collections/{id}/sync-requests",
-            post(sync_collection_requests),
+            post(sync_collection_requests).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
         )
         .route("/api/v1/requests", post(create_request))
         .route(

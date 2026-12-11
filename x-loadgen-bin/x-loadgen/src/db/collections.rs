@@ -11,8 +11,8 @@ use serde_json::{Value, json};
 use super::error::StoreError;
 use super::workspace::{
     AssertionsSpec, EnvVarRow, HttpAuthSpec, KeyValueRow, MazbriRequestSpec, PROTOCOL_MAZBRI,
-    RequestBodySpec, TlsSpec, default_http_protocol, new_id, non_empty_owned, now_ms,
-    validate_protocol,
+    PayloadPoolSpec, RequestBodySpec, TlsSpec, default_http_protocol, new_id, non_empty_owned,
+    now_ms, validate_protocol,
 };
 use crate::capture::{self, CaptureSpec};
 
@@ -100,6 +100,8 @@ pub struct SavedRequest {
     pub tls: TlsSpec,
     pub assertions: AssertionsSpec,
     pub captures: Vec<CaptureSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_pool: Option<PayloadPoolSpec>,
     pub weight: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<i64>,
@@ -127,6 +129,7 @@ impl SavedRequest {
             tls: self.tls.clone(),
             assertions: self.assertions.clone(),
             captures: self.captures.clone(),
+            payload_pool: self.payload_pool.clone(),
             weight: self.weight,
             timeout_secs: self.timeout_secs,
         }
@@ -178,6 +181,9 @@ pub struct RequestDraft {
     /// Values read from the response and stored as `{{captures.<name>}}`.
     #[serde(default)]
     pub captures: Vec<CaptureSpec>,
+    /// Optional per-request sample pool (`rows` or `bodies`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_pool: Option<PayloadPoolSpec>,
     #[serde(default = "default_weight")]
     pub weight: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -202,6 +208,7 @@ impl Default for RequestDraft {
             tls: TlsSpec::default(),
             assertions: AssertionsSpec::default(),
             captures: Vec::new(),
+            payload_pool: None,
             weight: 1,
             timeout_secs: None,
         }
@@ -253,6 +260,12 @@ impl RequestDraft {
             })
             .collect();
         capture::validate(&captures).map_err(StoreError::invalid)?;
+        let payload_pool = if let Some(pool) = self.payload_pool.as_ref() {
+            pool.validate()?;
+            Some(pool.normalized())
+        } else {
+            None
+        };
         let mut mazbri = self.mazbri.clone();
         if protocol == PROTOCOL_MAZBRI {
             mazbri.validate()?;
@@ -277,6 +290,7 @@ impl RequestDraft {
             tls: self.tls.clone(),
             assertions: self.assertions.clone(),
             captures: self.captures.clone(),
+            payload_pool,
             weight: self.weight,
             timeout_secs: self.timeout_secs,
         })
@@ -300,6 +314,7 @@ pub struct NormalizedRequest {
     pub tls: TlsSpec,
     pub assertions: AssertionsSpec,
     pub captures: Vec<CaptureSpec>,
+    pub payload_pool: Option<PayloadPoolSpec>,
     pub weight: i64,
     pub timeout_secs: Option<i64>,
 }
@@ -514,7 +529,7 @@ pub fn list_collection_tree(conn: &Connection) -> Result<Vec<CollectionNode>, St
         "SELECT id, collection_id, name, sort_order, protocol, method, endpoint,
                 params_json, headers_json, body_json, auth_json, mazbri_json,
                 tls_json, assertions_json, weight, timeout_secs, created_at, updated_at,
-                captures_json
+                captures_json, payload_pool_json
          FROM requests ORDER BY sort_order ASC, created_at ASC",
     )?;
     let reqs: Vec<SavedRequest> = req_stmt
@@ -625,13 +640,17 @@ pub fn create_request(conn: &Connection, draft: &RequestDraft) -> Result<SavedRe
         Some(order) => order,
         None => next_request_order(conn, collection_id)?,
     };
+    let payload_pool_json = norm
+        .payload_pool
+        .as_ref()
+        .and_then(|pool| serde_json::to_string(pool).ok());
     conn.execute(
         "INSERT INTO requests (
             id, collection_id, name, sort_order, protocol, method, endpoint,
             params_json, headers_json, body_json, auth_json, mazbri_json,
             tls_json, assertions_json, weight, timeout_secs, created_at, updated_at,
-            captures_json
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?17, ?18)",
+            captures_json, payload_pool_json
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?17, ?18, ?19)",
         params![
             id,
             collection_id,
@@ -650,7 +669,8 @@ pub fn create_request(conn: &Connection, draft: &RequestDraft) -> Result<SavedRe
             norm.weight,
             norm.timeout_secs,
             now,
-            serde_json::to_string(&norm.captures).unwrap_or_else(|_| "[]".into())
+            serde_json::to_string(&norm.captures).unwrap_or_else(|_| "[]".into()),
+            payload_pool_json
         ],
     )?;
     get_request(conn, &id)
@@ -676,12 +696,17 @@ pub fn update_request(
     let _ = get_collection(conn, collection_id)?;
     let now = now_ms()?;
     let sort_order = draft.sort_order.unwrap_or(existing.sort_order);
+    let payload_pool_json = norm
+        .payload_pool
+        .as_ref()
+        .and_then(|pool| serde_json::to_string(pool).ok());
     conn.execute(
         "UPDATE requests SET
             collection_id = ?1, name = ?2, sort_order = ?3, protocol = ?4, method = ?5,
             endpoint = ?6, params_json = ?7, headers_json = ?8, body_json = ?9,
             auth_json = ?10, mazbri_json = ?11, tls_json = ?12, assertions_json = ?13,
-            weight = ?14, timeout_secs = ?15, updated_at = ?16, captures_json = ?18
+            weight = ?14, timeout_secs = ?15, updated_at = ?16, captures_json = ?18,
+            payload_pool_json = ?19
          WHERE id = ?17",
         params![
             collection_id,
@@ -701,7 +726,8 @@ pub fn update_request(
             norm.timeout_secs,
             now,
             id,
-            serde_json::to_string(&norm.captures).unwrap_or_else(|_| "[]".into())
+            serde_json::to_string(&norm.captures).unwrap_or_else(|_| "[]".into()),
+            payload_pool_json
         ],
     )?;
     get_request(conn, id)
@@ -749,7 +775,7 @@ pub fn sync_collection_requests(
         "SELECT id, collection_id, name, sort_order, protocol, method, endpoint,
                 params_json, headers_json, body_json, auth_json, mazbri_json,
                 tls_json, assertions_json, weight, timeout_secs, created_at, updated_at,
-                captures_json
+                captures_json, payload_pool_json
          FROM requests WHERE collection_id = ?1 ORDER BY sort_order ASC, created_at ASC",
     )?;
     let existing_list: Vec<SavedRequest> = existing_stmt
@@ -834,7 +860,7 @@ pub fn get_request(conn: &Connection, id: &str) -> Result<SavedRequest, StoreErr
         "SELECT id, collection_id, name, sort_order, protocol, method, endpoint,
                 params_json, headers_json, body_json, auth_json, mazbri_json,
                 tls_json, assertions_json, weight, timeout_secs, created_at, updated_at,
-                captures_json
+                captures_json, payload_pool_json
          FROM requests WHERE id = ?1",
         params![id],
         request_from_row,
@@ -1144,6 +1170,10 @@ fn parse_hopp_or_native_request(val: &Value, collection_id: &str) -> RequestDraf
         .get("captures")
         .and_then(|v| serde_json::from_value(v.clone()).ok())
         .unwrap_or_default();
+    let payload_pool: Option<PayloadPoolSpec> = val
+        .get("payload_pool")
+        .filter(|v| !v.is_null())
+        .and_then(|v| serde_json::from_value(v.clone()).ok());
     let weight = val
         .get("weight")
         .and_then(Value::as_i64)
@@ -1166,6 +1196,7 @@ fn parse_hopp_or_native_request(val: &Value, collection_id: &str) -> RequestDraf
         tls,
         assertions,
         captures,
+        payload_pool,
         weight,
         timeout_secs,
     }
@@ -1277,6 +1308,7 @@ fn request_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SavedRequest> {
     let tls_raw: String = row.get(12)?;
     let assertions_raw: String = row.get(13)?;
     let captures_raw: String = row.get(18)?;
+    let payload_pool_raw: Option<String> = row.get(19)?;
     Ok(SavedRequest {
         id: row.get(0)?,
         collection_id: row.get(1)?,
@@ -1293,6 +1325,7 @@ fn request_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SavedRequest> {
         tls: serde_json::from_str(&tls_raw).unwrap_or_default(),
         assertions: serde_json::from_str(&assertions_raw).unwrap_or_default(),
         captures: serde_json::from_str(&captures_raw).unwrap_or_default(),
+        payload_pool: payload_pool_raw.and_then(|raw| serde_json::from_str(&raw).ok()),
         weight: row.get(14)?,
         timeout_secs: row.get(15)?,
         created_at: row.get(16)?,

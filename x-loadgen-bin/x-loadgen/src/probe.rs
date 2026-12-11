@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::time::Instant;
 
 use reqwest::Method;
@@ -26,7 +27,7 @@ use crate::db::{StoreError, TraceEcho};
 use crate::engine::mazbri::{build_gateway_request, decode_error_class, unix_now_secs};
 use crate::engine::snapshot::{ExecutionRequest, ExecutionTarget, compile_single_request_target};
 use crate::engine::transport::{
-    CachedGatewayBody, PreparedRequest, RequestIds, Weighted, active_kv_pairs,
+    CachedGatewayBody, PreparedPayloadPool, PreparedRequest, RequestIds, Weighted, active_kv_pairs,
     build_client_for_tls, join_url, pick_weighted, render_http_call,
 };
 use crate::expect::{DetailedCheckResult, Judge, TransportExpect, eval_checks_detailed, judge};
@@ -197,6 +198,10 @@ pub async fn run_probe(
     let transport_expect = TransportExpect::parse(&exec_req.assertions.expect_transport)
         .unwrap_or(TransportExpect::Ok);
 
+    let payload_pool = exec_req
+        .payload_pool
+        .as_ref()
+        .map(PreparedPayloadPool::from_spec);
     let mut prepared = PreparedRequest {
         product_id_template: exec_req.mazbri.product_id.clone(),
         method,
@@ -214,24 +219,53 @@ pub async fn run_probe(
         captures: exec_req.captures.clone(),
         custom_client: None,
         mazbri_mode: None,
+        payload_pool,
+        rr_counter: AtomicU64::new(seq),
         static_gateway_body: CachedGatewayBody::Dynamic,
         static_gateway_plaintext: None,
+        static_gateway_plaintext_pool: None,
     };
     if exec_req.protocol == PROTOCOL_MAZBRI {
         prepared.init_mazbri_cache();
     }
 
-    let runtime = RuntimeVars::for_index(seq).with_captures(captures);
-    let unresolved = collect_unresolved(exec_req, target.gateway_base_url.as_deref(), &runtime);
+    let pool_idx = prepared.draw_pool_slot();
+    let body_override = prepared.pool_body(pool_idx);
+    let mut runtime = RuntimeVars::for_index(seq).with_captures(captures);
+    if let Some(row) = prepared.pool_row(pool_idx) {
+        runtime = runtime.with_row(row);
+    }
+    let unresolved = collect_unresolved(
+        exec_req,
+        target.gateway_base_url.as_deref(),
+        &runtime,
+        body_override,
+    );
     let ids = RequestIds::for_probe(trace_sampled);
 
     let mut response = if exec_req.protocol == PROTOCOL_MAZBRI {
         run_mazbri_probe(
-            &client, &target, exec_req, &prepared, &runtime, &ids, unresolved,
+            &client,
+            &target,
+            exec_req,
+            &prepared,
+            &runtime,
+            body_override,
+            &ids,
+            unresolved,
         )
         .await
     } else {
-        run_http_probe(&client, &target, &prepared, &runtime, &ids, unresolved).await
+        run_http_probe(
+            &client,
+            &target,
+            &prepared,
+            &runtime,
+            body_override,
+            &ids,
+            unresolved,
+        )
+        .await
     };
     attach_ids(&mut response, &ids);
     response.tenant_name = match response.mazbri_wire.as_ref() {
@@ -279,6 +313,7 @@ async fn run_http_probe(
     target: &ExecutionTarget,
     prepared: &PreparedRequest,
     runtime: &RuntimeVars,
+    body_override: Option<&str>,
     ids: &RequestIds,
     unresolved: Vec<String>,
 ) -> ProbeResponse {
@@ -291,6 +326,7 @@ async fn run_http_probe(
         runtime,
         picked_api_key,
         ids,
+        body_override,
     );
 
     let preview_headers = call
@@ -469,13 +505,14 @@ async fn decode_http_probe_response(
     }
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 async fn run_mazbri_probe(
     client: &reqwest::Client,
     target: &ExecutionTarget,
     exec_req: &ExecutionRequest,
     prepared: &PreparedRequest,
     runtime: &RuntimeVars,
+    body_override: Option<&str>,
     ids: &RequestIds,
     unresolved: Vec<String>,
 ) -> ProbeResponse {
@@ -512,7 +549,7 @@ async fn run_mazbri_probe(
         }
     };
 
-    let gw_req = build_gateway_request(prepared, runtime);
+    let gw_req = build_gateway_request(prepared, runtime, body_override);
     let inner_json = serde_json::to_value(&gw_req).unwrap_or(Value::Null);
     let inner_pretty = serde_json::to_string_pretty(&inner_json).unwrap_or_default();
 
@@ -998,6 +1035,7 @@ fn collect_unresolved(
     req: &ExecutionRequest,
     env_base_url: Option<&str>,
     runtime: &RuntimeVars,
+    body_override: Option<&str>,
 ) -> Vec<String> {
     let mut missing = Vec::new();
     let mut scan = |s: &str| {
@@ -1023,7 +1061,7 @@ fn collect_unresolved(
             scan(&h.value);
         }
     }
-    if let Some(b) = req.body.body.as_deref() {
+    if let Some(b) = body_override.or(req.body.body.as_deref()) {
         scan(b);
     }
     for f in &req.body.form {

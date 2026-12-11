@@ -1,6 +1,8 @@
 //! Shared Hoppscotch-style request, auth, TLS, variable, assertion, and Mazbri
 //! tenant primitives persisted across collections, environments, and snapshots.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use x_loadgen_sdk::TenantSettings;
@@ -152,6 +154,110 @@ impl EnvVarRow {
             },
             secret: self.secret,
             active: self.active,
+        }
+    }
+}
+
+/// Maximum number of entries allowed in a single request's [`PayloadPoolSpec`].
+pub const MAX_PAYLOAD_POOL_ITEMS: usize = 100;
+/// Maximum serialized byte size of a single request's [`PayloadPoolSpec`] (512 KiB).
+pub const MAX_PAYLOAD_POOL_BYTES: usize = 512 * 1024;
+
+fn default_pool_selection() -> String {
+    "random".to_string()
+}
+
+/// Optional per-request inline sample pool (`rows` for `{{row.<key>}}` interpolation
+/// OR `bodies` for full JSON body switching; mutually exclusive).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PayloadPoolSpec {
+    /// `"random"` (default) or `"round_robin"`.
+    #[serde(default = "default_pool_selection")]
+    pub selection: String,
+    /// Bound variable rows: one row is atomically drawn per request and exposed as `{{row.<key>}}`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rows: Vec<BTreeMap<String, String>>,
+    /// Full body strings: one body is atomically drawn per request (mutually exclusive with `rows`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bodies: Vec<String>,
+}
+
+impl PayloadPoolSpec {
+    /// Number of entries in whichever pool mode is populated.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        if self.rows.is_empty() {
+            self.bodies.len()
+        } else {
+            self.rows.len()
+        }
+    }
+
+    /// Whether both `rows` and `bodies` are empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty() && self.bodies.is_empty()
+    }
+
+    /// Validate selection mode, mutual exclusivity, non-empty pool, item cap (`<= 100`),
+    /// and serialized byte cap (`<= 512 KiB`).
+    ///
+    /// # Errors
+    ///
+    /// Returns validation error when selection is invalid, both or neither of `rows`/`bodies`
+    /// are populated, item count exceeds 100, or serialized size exceeds 512 KiB.
+    pub fn validate(&self) -> Result<(), StoreError> {
+        let sel = self.selection.trim();
+        if !matches!(sel, "random" | "round_robin") {
+            return Err(StoreError::invalid(format!(
+                "payload_pool.selection must be 'random' or 'round_robin', got {sel:?}"
+            )));
+        }
+        let has_rows = !self.rows.is_empty();
+        let has_bodies = !self.bodies.is_empty();
+        if has_rows && has_bodies {
+            return Err(StoreError::invalid(
+                "payload_pool.rows and payload_pool.bodies are mutually exclusive",
+            ));
+        }
+        if !has_rows && !has_bodies {
+            return Err(StoreError::invalid(
+                "payload_pool must provide non-empty rows or bodies",
+            ));
+        }
+        let count = self.len();
+        if count > MAX_PAYLOAD_POOL_ITEMS {
+            return Err(StoreError::invalid(format!(
+                "payload_pool has {count} items, exceeding limit of {MAX_PAYLOAD_POOL_ITEMS}"
+            )));
+        }
+        if has_rows {
+            for (idx, row) in self.rows.iter().enumerate() {
+                if row.keys().any(|k| k.trim().is_empty()) {
+                    return Err(StoreError::invalid(format!(
+                        "payload_pool.rows[{idx}] contains an empty key"
+                    )));
+                }
+            }
+        }
+        let encoded_len = serde_json::to_vec(self)
+            .map_err(|err| StoreError::invalid(format!("payload_pool serialize error: {err}")))?
+            .len();
+        if encoded_len > MAX_PAYLOAD_POOL_BYTES {
+            return Err(StoreError::invalid(format!(
+                "payload_pool serialized size ({encoded_len} bytes) exceeds limit of {MAX_PAYLOAD_POOL_BYTES} bytes"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Return a normalized copy with trimmed `selection`.
+    #[must_use]
+    pub fn normalized(&self) -> Self {
+        Self {
+            selection: self.selection.trim().to_string(),
+            rows: self.rows.clone(),
+            bodies: self.bodies.clone(),
         }
     }
 }

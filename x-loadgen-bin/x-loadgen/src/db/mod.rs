@@ -266,7 +266,7 @@ pub fn unix_now_ms() -> Result<u64, SystemTimeError> {
 }
 
 /// Create the schema on an empty file, accept the current version, apply
-/// supported lossless incremental upgrades (`central v5 -> v6 -> v7`), and refuse
+/// supported lossless incremental upgrades (`central v5 -> v6 -> v7 -> v8`), and refuse
 /// unsupported versions with instructions.
 fn ensure_schema(
     conn: &Connection,
@@ -290,9 +290,13 @@ fn ensure_schema(
         migrate_central_v5_to_v6(conn).context("migrate central database schema v5 -> v6")?;
         version = 6;
     }
-    if kind == "central" && version == 6 && expected == 7 {
+    if kind == "central" && version == 6 && expected >= 7 {
         migrate_central_v6_to_v7(conn).context("migrate central database schema v6 -> v7")?;
-        return Ok(());
+        version = 7;
+    }
+    if kind == "central" && version == 7 && expected >= 8 {
+        migrate_central_v7_to_v8(conn).context("migrate central database schema v7 -> v8")?;
+        version = 8;
     }
     if version == expected {
         return Ok(());
@@ -302,6 +306,30 @@ fn ensure_schema(
          stop x-loadgen, clear the data directory {data_dir}, start again \
          and set the admin password on first login"
     )
+}
+
+fn migrate_central_v7_to_v8(conn: &Connection) -> Result<()> {
+    let (has_requests_table, has_pool_col): (bool, bool) = {
+        let mut stmt = conn.prepare("PRAGMA table_info(requests)")?;
+        let cols: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        (
+            !cols.is_empty(),
+            cols.iter().any(|c| c == "payload_pool_json"),
+        )
+    };
+    let tx = conn
+        .unchecked_transaction()
+        .context("begin v7 -> v8 migration transaction")?;
+    if has_requests_table && !has_pool_col {
+        tx.execute("ALTER TABLE requests ADD COLUMN payload_pool_json TEXT", [])
+            .context("add payload_pool_json to requests")?;
+    }
+    tx.pragma_update(None, "user_version", 8)
+        .context("set central user_version=8")?;
+    tx.commit().context("commit v7 -> v8 migration")?;
+    Ok(())
 }
 
 fn migrate_central_v6_to_v7(conn: &Connection) -> Result<()> {
@@ -470,7 +498,7 @@ mod tests {
         let err = open_central(&paths).expect_err("v2 central database is refused");
         let text = format!("{err:#}");
         assert!(text.contains("schema v2"), "{text}");
-        assert!(text.contains("needs v7"), "{text}");
+        assert!(text.contains("needs v8"), "{text}");
         assert!(text.contains("clear the data directory"), "{text}");
         assert!(text.contains(&dir.path.display().to_string()), "{text}");
 
@@ -565,11 +593,11 @@ mod tests {
             .expect("seed v5");
             v5.pragma_update(None, "user_version", 5).expect("v5");
         }
-        let conn = open_central(&paths).expect("migrate v5 -> v7");
+        let conn = open_central(&paths).expect("migrate v5 -> v8");
         let ver: i32 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .expect("ver");
-        assert_eq!(ver, 7);
+        assert_eq!(ver, 8);
         let hash: String = conn
             .query_row(
                 "SELECT password_hash FROM auth_state WHERE id = 1",
@@ -590,6 +618,104 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM callback_endpoints", [], |r| r.get(0))
             .expect("callback_endpoints created");
         assert_eq!(cb_count, 0);
+    }
+
+    #[test]
+    fn v6_and_v7_central_databases_migrate_losslessly_to_v8() {
+        for start_ver in [6_i32, 7_i32] {
+            let dir = TempDir::new(&format!("migrate-v{start_ver}-v8"));
+            let paths = dir.paths();
+            paths.ensure().expect("data dir");
+            {
+                let old = Connection::open(paths.central_db()).expect("open");
+                old.execute_batch(
+                    "CREATE TABLE collections (
+                       id TEXT PRIMARY KEY,
+                       parent_id TEXT,
+                       name TEXT NOT NULL,
+                       sort_order INTEGER NOT NULL DEFAULT 0,
+                       default_protocol TEXT NOT NULL DEFAULT 'http',
+                       auth_json TEXT NOT NULL DEFAULT '{}',
+                       headers_json TEXT NOT NULL DEFAULT '[]',
+                       variables_json TEXT NOT NULL DEFAULT '[]',
+                       description TEXT,
+                       created_at INTEGER NOT NULL,
+                       updated_at INTEGER NOT NULL
+                     );
+                     INSERT INTO collections (id, name, created_at, updated_at)
+                       VALUES ('col-1', 'c1', 1, 1);
+                     CREATE TABLE requests (
+                       id TEXT PRIMARY KEY,
+                       collection_id TEXT NOT NULL,
+                       name TEXT NOT NULL,
+                       sort_order INTEGER NOT NULL DEFAULT 0,
+                       protocol TEXT NOT NULL DEFAULT 'http',
+                       method TEXT NOT NULL DEFAULT 'GET',
+                       endpoint TEXT NOT NULL DEFAULT '',
+                       params_json TEXT NOT NULL DEFAULT '[]',
+                       headers_json TEXT NOT NULL DEFAULT '[]',
+                       body_json TEXT NOT NULL DEFAULT '{}',
+                       auth_json TEXT NOT NULL DEFAULT '{}',
+                       mazbri_json TEXT NOT NULL DEFAULT '{}',
+                       tls_json TEXT NOT NULL DEFAULT '{}',
+                       assertions_json TEXT NOT NULL DEFAULT '{}',
+                       weight INTEGER NOT NULL DEFAULT 1,
+                       timeout_secs INTEGER,
+                       created_at INTEGER NOT NULL,
+                       updated_at INTEGER NOT NULL,
+                       captures_json TEXT NOT NULL DEFAULT '[]'
+                     );
+                     INSERT INTO requests (id, collection_id, name, created_at, updated_at)
+                       VALUES ('req-1', 'col-1', 'kept', 1, 1);
+                     CREATE TABLE environments (
+                       id TEXT PRIMARY KEY,
+                       name TEXT NOT NULL UNIQUE,
+                       is_global INTEGER NOT NULL DEFAULT 0,
+                       gateway_base_url TEXT,
+                       variables_json TEXT NOT NULL DEFAULT '[]',
+                       http_auth_json TEXT NOT NULL DEFAULT '{}',
+                       tls_json TEXT NOT NULL DEFAULT '{}',
+                       note TEXT,
+                       created_at INTEGER NOT NULL,
+                       updated_at INTEGER NOT NULL
+                     );
+                     CREATE TABLE load_profiles (
+                       id TEXT PRIMARY KEY,
+                       name TEXT NOT NULL UNIQUE,
+                       created_at INTEGER NOT NULL,
+                       updated_at INTEGER NOT NULL
+                     );
+                     CREATE TABLE environment_tenants (
+                       id TEXT PRIMARY KEY,
+                       environment_id TEXT NOT NULL,
+                       name TEXT NOT NULL,
+                       weight INTEGER NOT NULL DEFAULT 1,
+                       api_key TEXT,
+                       encryption_mode TEXT NOT NULL DEFAULT 'none',
+                       tenant_id TEXT,
+                       tenant_key_base64 TEXT,
+                       suite TEXT,
+                       data_alg TEXT,
+                       mac_alg TEXT,
+                       require_signature INTEGER,
+                       allow_insecure INTEGER NOT NULL DEFAULT 0,
+                       created_at INTEGER NOT NULL,
+                       updated_at INTEGER NOT NULL
+                     );",
+                )
+                .expect("seed old schema");
+                old.pragma_update(None, "user_version", start_ver)
+                    .expect("set start_ver");
+            }
+            let conn = open_central(&paths).expect("migrate to v8");
+            let ver: i32 = conn
+                .pragma_query_value(None, "user_version", |r| r.get(0))
+                .expect("ver");
+            assert_eq!(ver, 8);
+            let saved = super::collections::get_request(&conn, "req-1").expect("existing request");
+            assert_eq!(saved.name, "kept");
+            assert!(saved.payload_pool.is_none());
+        }
     }
 
     fn fast_config() -> WriterConfig {

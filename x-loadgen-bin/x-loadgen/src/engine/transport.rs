@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as FmtWrite;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -18,8 +19,8 @@ use crate::capture::{self, CaptureSpec, Captures};
 use crate::db::TraceEcho;
 use crate::db::profiles::LoadConfig;
 use crate::db::workspace::{
-    HttpAuthSpec, KeyValueRow, PROTOCOL_HTTP, PROTOCOL_MAZBRI, RequestBodySpec, TlsSpec,
-    non_empty_owned, non_empty_str,
+    HttpAuthSpec, KeyValueRow, PROTOCOL_HTTP, PROTOCOL_MAZBRI, PayloadPoolSpec, RequestBodySpec,
+    TlsSpec, non_empty_owned, non_empty_str,
 };
 use crate::engine::mazbri::MazbriTenant;
 use crate::engine::metrics::unix_now_ms;
@@ -361,6 +362,44 @@ pub(crate) enum CachedGatewayBody {
     Static(Option<Value>),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PoolSelection {
+    Random,
+    RoundRobin,
+}
+
+pub(crate) enum PreparedPayloadPool {
+    Rows {
+        selection: PoolSelection,
+        rows: Vec<Arc<BTreeMap<String, String>>>,
+    },
+    Bodies {
+        selection: PoolSelection,
+        bodies: Vec<String>,
+    },
+}
+
+impl PreparedPayloadPool {
+    pub(crate) fn from_spec(spec: &PayloadPoolSpec) -> Self {
+        let selection = if spec.selection.trim() == "round_robin" {
+            PoolSelection::RoundRobin
+        } else {
+            PoolSelection::Random
+        };
+        if spec.rows.is_empty() {
+            Self::Bodies {
+                selection,
+                bodies: spec.bodies.clone(),
+            }
+        } else {
+            Self::Rows {
+                selection,
+                rows: spec.rows.iter().cloned().map(Arc::new).collect(),
+            }
+        }
+    }
+}
+
 pub(crate) struct PreparedRequest {
     pub(crate) product_id_template: String,
     pub(crate) method: Method,
@@ -376,15 +415,98 @@ pub(crate) struct PreparedRequest {
     pub(crate) captures: Vec<CaptureSpec>,
     pub(crate) custom_client: Option<Client>,
     pub(crate) mazbri_mode: Option<PreparedMazbriMode>,
+    pub(crate) payload_pool: Option<PreparedPayloadPool>,
+    pub(crate) rr_counter: AtomicU64,
     pub(crate) static_gateway_body: CachedGatewayBody,
     pub(crate) static_gateway_plaintext: Option<Vec<u8>>,
+    pub(crate) static_gateway_plaintext_pool: Option<Vec<Vec<u8>>>,
 }
 
 impl PreparedRequest {
+    /// Atomically select an index in `payload_pool` according to its selection strategy.
+    pub(crate) fn draw_pool_slot(&self) -> Option<usize> {
+        let pool = self.payload_pool.as_ref()?;
+        let (selection, len) = match pool {
+            PreparedPayloadPool::Rows { selection, rows } => (*selection, rows.len()),
+            PreparedPayloadPool::Bodies { selection, bodies } => (*selection, bodies.len()),
+        };
+        if len == 0 {
+            return None;
+        }
+        if len == 1 {
+            return Some(0);
+        }
+        Some(match selection {
+            PoolSelection::Random => rand::rng().random_range(0..len),
+            PoolSelection::RoundRobin => {
+                let n = self.rr_counter.fetch_add(1, Ordering::Relaxed);
+                usize::try_from(n % (len as u64)).unwrap_or(0)
+            }
+        })
+    }
+
+    pub(crate) fn pool_row(&self, idx: Option<usize>) -> Option<Arc<BTreeMap<String, String>>> {
+        let idx = idx?;
+        match self.payload_pool.as_ref()? {
+            PreparedPayloadPool::Rows { rows, .. } => rows.get(idx).cloned(),
+            PreparedPayloadPool::Bodies { .. } => None,
+        }
+    }
+
+    pub(crate) fn pool_body(&self, idx: Option<usize>) -> Option<&str> {
+        let idx = idx?;
+        match self.payload_pool.as_ref()? {
+            PreparedPayloadPool::Bodies { bodies, .. } => bodies.get(idx).map(String::as_str),
+            PreparedPayloadPool::Rows { .. } => None,
+        }
+    }
+
     /// Pre-render static variables and cache parsed JSON `Value` / serialized
     /// `GatewayRequest` bytes when runtime placeholders (`seq`, `$timestamp*`,
-    /// `$random*`, `$choice`, `captures.*`) are absent.
+    /// `$random*`, `$choice`, `captures.*`, `row.*`) are absent.
     pub(crate) fn init_mazbri_cache(&mut self) {
+        let rest_has_rt = has_runtime_tokens(&self.product_id_template)
+            || has_runtime_tokens(&self.endpoint_template)
+            || self
+                .params
+                .iter()
+                .any(|(k, v)| has_runtime_tokens(k) || has_runtime_tokens(v))
+            || self
+                .headers
+                .iter()
+                .any(|(k, v)| has_runtime_tokens(k) || has_runtime_tokens(v));
+        let empty_rt = RuntimeVars::empty(0);
+
+        if let Some(pool) = self.payload_pool.as_ref() {
+            self.static_gateway_body = CachedGatewayBody::Dynamic;
+            self.static_gateway_plaintext = None;
+            self.static_gateway_plaintext_pool = None;
+            if let PreparedPayloadPool::Bodies { bodies, .. } = pool
+                && !rest_has_rt
+                && !bodies.iter().any(|b| has_runtime_tokens(b))
+            {
+                let mut pool_bytes = Vec::with_capacity(bodies.len());
+                let mut all_ok = true;
+                for body_str in bodies {
+                    let gw_req = crate::engine::mazbri::build_gateway_request(
+                        self,
+                        &empty_rt,
+                        Some(body_str),
+                    );
+                    if let Ok(bytes) = serde_json::to_vec(&gw_req) {
+                        pool_bytes.push(bytes);
+                    } else {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                if all_ok {
+                    self.static_gateway_plaintext_pool = Some(pool_bytes);
+                }
+            }
+            return;
+        }
+
         let ct = self
             .body
             .content_type
@@ -404,24 +526,17 @@ impl PreparedRequest {
             }
             _ => self.body.body.as_deref().is_some_and(has_runtime_tokens),
         };
-        let empty_rt = RuntimeVars::empty(0);
         if !body_has_rt {
-            self.static_gateway_body = CachedGatewayBody::Static(
-                crate::engine::mazbri::render_gateway_body(&self.body, &self.variables, &empty_rt),
-            );
+            self.static_gateway_body =
+                CachedGatewayBody::Static(crate::engine::mazbri::render_gateway_body(
+                    &self.body,
+                    &self.variables,
+                    &empty_rt,
+                    None,
+                ));
         }
-        let rest_has_rt = has_runtime_tokens(&self.product_id_template)
-            || has_runtime_tokens(&self.endpoint_template)
-            || self
-                .params
-                .iter()
-                .any(|(k, v)| has_runtime_tokens(k) || has_runtime_tokens(v))
-            || self
-                .headers
-                .iter()
-                .any(|(k, v)| has_runtime_tokens(k) || has_runtime_tokens(v));
         if !body_has_rt && !rest_has_rt {
-            let gw_req = crate::engine::mazbri::build_gateway_request(self, &empty_rt);
+            let gw_req = crate::engine::mazbri::build_gateway_request(self, &empty_rt, None);
             self.static_gateway_plaintext = serde_json::to_vec(&gw_req).ok();
         }
     }
@@ -541,6 +656,10 @@ fn prepare_request(
         other => bail!("unsupported request protocol {other:?}"),
     };
 
+    let payload_pool = req
+        .payload_pool
+        .as_ref()
+        .map(PreparedPayloadPool::from_spec);
     let mut prepared = PreparedRequest {
         product_id_template: req.mazbri.product_id.clone(),
         method,
@@ -556,8 +675,11 @@ fn prepare_request(
         captures: req.captures.clone(),
         custom_client,
         mazbri_mode,
+        payload_pool,
+        rr_counter: AtomicU64::new(rand::rng().random()),
         static_gateway_body: CachedGatewayBody::Dynamic,
         static_gateway_plaintext: None,
+        static_gateway_plaintext_pool: None,
     };
     if prepared.mazbri_mode.is_some() {
         prepared.init_mazbri_cache();
@@ -677,6 +799,7 @@ pub(crate) fn render_http_call(
     runtime: &RuntimeVars,
     tenant_api_key: Option<&str>,
     ids: &RequestIds,
+    body_override: Option<&str>,
 ) -> RenderedHttpCall {
     let rendered_ep = render_str(&req.endpoint_template, &req.variables, runtime);
     let mut url = if rendered_ep.starts_with("http://") || rendered_ep.starts_with("https://") {
@@ -740,7 +863,8 @@ pub(crate) fn render_http_call(
         .iter()
         .any(|(k, _)| k.eq_ignore_ascii_case("content-type"));
 
-    let (body_bytes, content_type, body_preview) = render_body(&req.body, &req.variables, runtime);
+    let (body_bytes, content_type, body_preview) =
+        render_body(&req.body, &req.variables, runtime, body_override);
     let effective_ct = if has_explicit_ct { None } else { content_type };
 
     RenderedHttpCall {
@@ -805,16 +929,18 @@ fn render_body(
     spec: &RequestBodySpec,
     static_vars: &BTreeMap<String, String>,
     runtime: &RuntimeVars,
+    body_override: Option<&str>,
 ) -> (Option<Vec<u8>>, Option<String>, Option<String>) {
     let ct = spec
         .content_type
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"));
+    let effective_raw = body_override.or(spec.body.as_deref());
 
     match ct {
         None => {
-            if let Some(raw) = spec.body.as_deref().filter(|s| !s.is_empty()) {
+            if let Some(raw) = effective_raw.filter(|s| !s.is_empty()) {
                 let rendered = render_str(raw, static_vars, runtime);
                 (
                     Some(rendered.clone().into_bytes()),
@@ -827,7 +953,7 @@ fn render_body(
         }
         Some("application/x-www-form-urlencoded") => {
             let active_form = active_kv_pairs(&spec.form);
-            let encoded = if !active_form.is_empty() {
+            let encoded = if body_override.is_none() && !active_form.is_empty() {
                 active_form
                     .iter()
                     .map(|(k, v)| {
@@ -839,7 +965,7 @@ fn render_body(
                     })
                     .collect::<Vec<_>>()
                     .join("&")
-            } else if let Some(raw) = spec.body.as_deref() {
+            } else if let Some(raw) = effective_raw {
                 render_str(raw, static_vars, runtime)
             } else {
                 String::new()
@@ -869,7 +995,7 @@ fn render_body(
             )
         }
         Some(other_ct) => {
-            let rendered = render_str(spec.body.as_deref().unwrap_or(""), static_vars, runtime);
+            let rendered = render_str(effective_raw.unwrap_or(""), static_vars, runtime);
             (
                 Some(rendered.clone().into_bytes()),
                 Some(other_ct.to_string()),
@@ -911,23 +1037,38 @@ impl HttpExecutor {
         };
 
         let client = req.custom_client.as_ref().unwrap_or(&self.client);
-        let runtime = if req.mazbri_mode.is_some() && req.static_gateway_plaintext.is_some() {
+        let pool_idx = req.draw_pool_slot();
+        let can_skip_runtime = req.mazbri_mode.is_some()
+            && (req.static_gateway_plaintext.is_some()
+                || req.static_gateway_plaintext_pool.is_some());
+        let mut runtime = if can_skip_runtime {
             RuntimeVars::empty(ctx.index)
         } else {
             RuntimeVars::for_index(ctx.index).with_captures(self.latest_captures())
         };
+        if let Some(row) = req.pool_row(pool_idx) {
+            runtime = runtime.with_row(row);
+        }
         let mut outcome = if let Some(mazbri_mode) = req.mazbri_mode.as_ref() {
             match self.resolve_mazbri_tenant(started, ctx, mazbri_mode, &ids) {
                 Ok((name, tenant)) => {
                     tenant
-                        .execute(client, req, &ids, &runtime, Some(name))
+                        .execute(client, req, &ids, &runtime, pool_idx, Some(name))
                         .await
                 }
                 Err(failed) => *failed,
             }
         } else {
-            self.send_http(started, ctx, req, client, &ids, &runtime)
-                .await
+            self.send_http(
+                started,
+                ctx,
+                req,
+                client,
+                &ids,
+                &runtime,
+                req.pool_body(pool_idx),
+            )
+            .await
         };
         if !req.captures.is_empty() {
             outcome.captures = capture::extract(outcome.body.as_ref(), &req.captures);
@@ -952,6 +1093,7 @@ impl HttpExecutor {
         *latest = Arc::new(next);
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn send_http(
         &self,
         started: i64,
@@ -960,6 +1102,7 @@ impl HttpExecutor {
         client: &Client,
         ids: &RequestIds,
         runtime: &RuntimeVars,
+        body_override: Option<&str>,
     ) -> ExecOutcome {
         let tenant_api_key = ctx
             .tenant_name
@@ -967,7 +1110,14 @@ impl HttpExecutor {
             .and_then(|name| self.http_tenants.get(name))
             .and_then(|opt| opt.as_deref());
 
-        let call = render_http_call(self.base_url.as_deref(), req, runtime, tenant_api_key, ids);
+        let call = render_http_call(
+            self.base_url.as_deref(),
+            req,
+            runtime,
+            tenant_api_key,
+            ids,
+            body_override,
+        );
 
         let mut builder = client.request(req.method.clone(), &call.url);
         if let Some(timeout) = req.timeout {

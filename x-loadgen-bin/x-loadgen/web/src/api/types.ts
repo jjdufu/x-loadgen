@@ -109,6 +109,13 @@ export interface MazbriRequestSpec {
   inline_tenant?: TenantSpec | null;
 }
 
+/** Optional per-request inline sample pool (`rows` for `{{row.<key>}}` or `bodies` for full body switching). */
+export interface PayloadPoolSpec {
+  selection?: "random" | "round_robin" | string;
+  rows?: Record<string, string>[];
+  bodies?: string[];
+}
+
 export interface RequestDraft {
   id?: string | null;
   collection_id?: string | null;
@@ -125,6 +132,7 @@ export interface RequestDraft {
   tls: TlsSpec;
   assertions: AssertionsSpec;
   captures: CaptureSpec[];
+  payload_pool?: PayloadPoolSpec | null;
   weight: number;
   timeout_secs?: number | null;
 }

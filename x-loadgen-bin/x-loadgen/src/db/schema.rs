@@ -1,7 +1,7 @@
-//! SQL schema for the central database (v7) and per-worker sample databases (v3).
+//! SQL schema for the central database (v8) and per-worker sample databases (v3).
 
 /// Current `PRAGMA user_version` for the central catalog & run database.
-pub const USER_VERSION: i32 = 7;
+pub const USER_VERSION: i32 = 8;
 
 /// Current `PRAGMA user_version` for per-worker sample databases (`wNN.sqlite`).
 pub const WORKER_USER_VERSION: i32 = 3;
@@ -52,9 +52,10 @@ CREATE TABLE IF NOT EXISTS requests (
   assertions_json TEXT NOT NULL DEFAULT '{\"expect_transport\":\"ok\",\"checks\":[]}',
   weight          INTEGER NOT NULL DEFAULT 1,
   timeout_secs    INTEGER,
-  created_at      INTEGER NOT NULL,
-  updated_at      INTEGER NOT NULL,
-  captures_json   TEXT NOT NULL DEFAULT '[]'
+  created_at        INTEGER NOT NULL,
+  updated_at        INTEGER NOT NULL,
+  captures_json     TEXT NOT NULL DEFAULT '[]',
+  payload_pool_json TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_requests_collection ON requests(collection_id, sort_order);
 

@@ -428,6 +428,7 @@ export function createDefaultRequestDraft(
     tls: createDefaultTls(),
     assertions: createDefaultAssertions(),
     captures: [],
+    payload_pool: null,
     weight: 1,
     timeout_secs: null,
   };
@@ -529,6 +530,25 @@ export function normalizeDraftForApi(draft: RequestDraft): RequestDraft {
   copy.captures = (copy.captures ?? [])
     .map((c) => ({ name: c.name.trim(), path: c.path.trim() }))
     .filter((c) => c.name !== "" || c.path !== "");
+  if (copy.payload_pool) {
+    const rows = (copy.payload_pool.rows ?? []).filter(
+      (row) => row && typeof row === "object",
+    );
+    const bodies = (copy.payload_pool.bodies ?? []).filter(
+      (item) => typeof item === "string",
+    );
+    if (rows.length === 0 && bodies.length === 0) {
+      copy.payload_pool = null;
+    } else {
+      copy.payload_pool = {
+        selection: copy.payload_pool.selection?.trim() || "random",
+        ...(rows.length > 0 ? { rows } : {}),
+        ...(bodies.length > 0 ? { bodies } : {}),
+      };
+    }
+  } else {
+    copy.payload_pool = null;
+  }
   return copy;
 }
 

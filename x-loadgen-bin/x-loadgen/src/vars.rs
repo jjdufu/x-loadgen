@@ -11,7 +11,10 @@ use uuid::Uuid;
 
 use crate::capture::{CAPTURE_VAR_PREFIX, Captures};
 
-/// Per-request runtime tokens (`{{seq}}` / `<<seq>>`, `$randomUUID`, etc.).
+/// Prefix for per-request payload-pool row bindings (`{{row.<key>}}`).
+pub const ROW_VAR_PREFIX: &str = "row.";
+
+/// Per-request runtime tokens (`{{seq}}` / `<<seq>>`, `$randomUUID`, `{{row.<key>}}`, etc.).
 #[derive(Debug, Clone)]
 pub struct RuntimeVars {
     /// Monotonic 0-based request index (`{{seq}}` / `<<seq>>`).
@@ -20,6 +23,8 @@ pub struct RuntimeVars {
     pub uuid: String,
     /// Latest captured values (`{{captures.<name>}}`).
     pub captures: Arc<Captures>,
+    /// Atomically drawn row from `payload_pool.rows` (`{{row.<key>}}`).
+    pub row: Option<Arc<BTreeMap<String, String>>>,
 }
 
 impl RuntimeVars {
@@ -30,6 +35,7 @@ impl RuntimeVars {
             seq,
             uuid: Uuid::new_v4().to_string(),
             captures: Arc::default(),
+            row: None,
         }
     }
 
@@ -40,6 +46,7 @@ impl RuntimeVars {
             seq,
             uuid: String::new(),
             captures: Arc::default(),
+            row: None,
         }
     }
 
@@ -47,6 +54,13 @@ impl RuntimeVars {
     #[must_use]
     pub fn with_captures(mut self, captures: Arc<Captures>) -> Self {
         self.captures = captures;
+        self
+    }
+
+    /// Same tokens with `row` readable as `{{row.<key>}}`.
+    #[must_use]
+    pub fn with_row(mut self, row: Arc<BTreeMap<String, String>>) -> Self {
+        self.row = Some(row);
         self
     }
 }
@@ -122,7 +136,7 @@ pub fn unresolved_tokens(
 }
 
 /// Whether `template` references any per-request runtime token (`seq`,
-/// `$timestamp*`, `$random*`, `$choice`, or `captures.*`).
+/// `$timestamp*`, `$random*`, `$choice`, `captures.*`, or `row.*`).
 #[must_use]
 pub fn has_runtime_tokens(template: &str) -> bool {
     if !template.contains("<<") && !template.contains("{{") {
@@ -146,6 +160,7 @@ fn is_runtime_token(name: &str) -> bool {
             | "$guid"
             | "$randomInt"
     ) || name.starts_with(CAPTURE_VAR_PREFIX)
+        || name.starts_with(ROW_VAR_PREFIX)
 }
 
 fn scan_tokens(template: &str) -> Vec<String> {
@@ -311,10 +326,19 @@ fn resolve_token(
                     .map_or(0, |d| u64::from(d.subsec_nanos()));
             Some((mixed % 1000).to_string())
         }
-        _ => match name.strip_prefix(CAPTURE_VAR_PREFIX) {
-            Some(capture) => runtime.captures.get(capture).cloned(),
-            None => vars.get(name).cloned(),
-        },
+        _ => {
+            if let Some(capture) = name.strip_prefix(CAPTURE_VAR_PREFIX) {
+                runtime.captures.get(capture).cloned()
+            } else if let Some(row_key) = name.strip_prefix(ROW_VAR_PREFIX) {
+                runtime
+                    .row
+                    .as_ref()
+                    .and_then(|row| row.get(row_key))
+                    .cloned()
+            } else {
+                vars.get(name).cloned()
+            }
+        }
     }
 }
 
@@ -418,5 +442,27 @@ mod tests {
         assert!(has_runtime_tokens(r#"{"c":"{{$choice(a|b)}}"}"#));
         assert!(has_runtime_tokens(r#"{"t":"{{$timestampMs}}"}"#));
         assert!(has_runtime_tokens(r#"{"p":"{{captures.token}}"}"#));
+        assert!(has_runtime_tokens(r#"{"v":"{{row.vin}}"}"#));
+    }
+
+    #[test]
+    fn row_tokens_resolve_from_drawn_row_and_combine_with_random_uuid() {
+        let vars = BTreeMap::new();
+        let mut row = BTreeMap::new();
+        row.insert("plate".into(), "浙A88888".into());
+        row.insert("vin".into(), "VIN123456".into());
+        let rt = RuntimeVars::for_index(3).with_row(std::sync::Arc::new(row));
+        let rendered = render_str(
+            r#"{"accessId":"{{$randomUUID}}","plate":"{{row.plate}}","vin":"<<row.vin>>"}"#,
+            &vars,
+            &rt,
+        );
+        assert!(rendered.contains(&rt.uuid));
+        assert!(rendered.contains(r#""plate":"浙A88888""#));
+        assert!(rendered.contains(r#""vin":"VIN123456""#));
+        assert_eq!(
+            unresolved_tokens("{{row.plate}} {{row.missing}}", &vars, &rt),
+            vec!["row.missing".to_string()]
+        );
     }
 }
