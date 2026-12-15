@@ -132,6 +132,10 @@ function renderCharts(): void {
   const eventLines: { xAxis: string; name: string }[] = [];
   const labelMap: Record<string, string> = {
     traffic: "调参",
+    paused: "暂停",
+    resumed: "恢复",
+    guard_paused: "熔断暂停",
+    guard_stopped: "熔断停止",
     resume: "续跑",
     interrupted: "中断",
     stop: "停止",
@@ -207,6 +211,19 @@ function renderCharts(): void {
             itemStyle: { color: "#f43f5e" },
             data: pts.map((p) => p.failure || 0),
           },
+          ...(pts.some((p) => p.target_qps != null)
+            ? [
+                {
+                  name: "目标 QPS",
+                  type: "line" as const,
+                  showSymbol: false,
+                  smooth: false,
+                  lineStyle: { width: 1.5, type: "dashed" as const },
+                  itemStyle: { color: "#f59e0b" },
+                  data: pts.map((p) => p.target_qps ?? null),
+                },
+              ]
+            : []),
         ],
       },
       true,

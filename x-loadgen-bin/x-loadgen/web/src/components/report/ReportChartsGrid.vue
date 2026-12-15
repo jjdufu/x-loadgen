@@ -453,19 +453,22 @@ function renderAll(): void {
     }
   });
   const eventLines: { xAxis: string; name: string; label: { formatter: string; color: string } }[] = [];
+  const eventLabels: Record<string, string> = {
+    traffic: "调参",
+    paused: "暂停",
+    resumed: "恢复",
+    guard_paused: "熔断暂停",
+    guard_stopped: "熔断停止",
+    resume: "续跑",
+    interrupted: "中断",
+    stop: "停止",
+  };
   for (const ev of props.timeline) {
-    if (!["traffic", "resume", "interrupted", "stop"].includes(ev.event)) continue;
+    const lbl = eventLabels[ev.event];
+    if (!lbl) continue;
     const sec = Math.floor(ev.ts / 1000);
     const idx = secToIdx.get(sec);
     if (idx !== undefined) {
-      const lbl =
-        ev.event === "traffic"
-          ? "调参"
-          : ev.event === "resume"
-            ? "续跑"
-            : ev.event === "interrupted"
-              ? "中断"
-              : "停止";
       eventLines.push({
         xAxis: labels[idx]!,
         name: lbl,
@@ -475,6 +478,7 @@ function renderAll(): void {
   }
 
   // 1. Throughput
+  const hasTargetQps = props.series.some((p) => p.target_qps != null);
   const cTp = getOrInit("throughput", throughputEl.value);
   if (cTp) {
     cTp.setOption(
@@ -483,7 +487,10 @@ function renderAll(): void {
         backgroundColor: "transparent",
         tooltip,
         grid: { left: 46, right: 16, top: 34, bottom: 26 },
-        legend: { data: ["总样本/s", "成功/s", "失败/s"], textStyle: { color: axisColor, fontSize: 11 } },
+        legend: {
+          data: hasTargetQps ? ["总样本/s", "成功/s", "失败/s", "目标 QPS"] : ["总样本/s", "成功/s", "失败/s"],
+          textStyle: { color: axisColor, fontSize: 11 },
+        },
         xAxis: { type: "category", data: labels, axisLine: { lineStyle: { color: gridColor } }, axisLabel: { color: axisColor, fontSize: 11 } },
         yAxis: { type: "value", splitLine: { lineStyle: { color: gridColor } }, axisLabel: { color: axisColor, fontSize: 11 } },
         series: [
@@ -499,6 +506,9 @@ function renderAll(): void {
           },
           { name: "成功/s", type: "line", showSymbol: showDot, lineStyle: { width: 2 }, itemStyle: { color: ok }, data: props.series.map((p) => p.success || 0) },
           { name: "失败/s", type: "line", showSymbol: showDot, lineStyle: { width: 2 }, itemStyle: { color: err }, data: props.series.map((p) => p.failure || 0) },
+          ...(hasTargetQps
+            ? [{ name: "目标 QPS", type: "line" as const, showSymbol: false, lineStyle: { width: 1.5, type: "dashed" as const }, itemStyle: { color: warn }, data: props.series.map((p) => p.target_qps ?? null) }]
+            : []),
         ],
       },
       true,

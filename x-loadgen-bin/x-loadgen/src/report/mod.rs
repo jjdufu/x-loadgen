@@ -17,12 +17,12 @@ use crate::db::DataPaths;
 use crate::db::open_existing_worker;
 use crate::db::profiles::MODEL_OPEN_LOOP;
 use crate::db::runs::{
-    RunRecord, latest_checkpoint_blobs, latest_checkpoint_timeseries, list_timeline, list_windows,
+    RunRecord, TimelineEvent, latest_checkpoint_blobs, latest_checkpoint_timeseries, list_timeline,
+    list_windows,
 };
-use crate::engine::RunSnapshot;
 use crate::engine::{
-    CounterSnapshot, LatencyStats, RING_CAPACITY, RingSlot, merge_latency_stats,
-    merge_timeseries_slots,
+    CounterSnapshot, LatencyStats, RING_CAPACITY, RampCurve, RingSlot, RunSnapshot,
+    merge_latency_stats, merge_timeseries_slots,
 };
 use crate::report::breakdown::{BreakdownContext, PerSecondSampleStats};
 use crate::report::redact::{apply_secrets, collect_secrets, redact_snapshot_json, scrub_text};
@@ -74,26 +74,24 @@ pub fn build_report(input: &ReportInput<'_>) -> Result<Value> {
         .filter(|&v| v > 0.0)
         .unwrap_or(500.0);
 
-    let effective_elapsed_ms_prelim = effective_elapsed_ms(
-        input.record,
-        &windows,
-        parsed_snap
-            .as_ref()
-            .map_or_else(LoadShape::default, |s| LoadShape {
-                warmup_ms: s.template.warmup_secs.saturating_mul(1000).max(0),
-                ramp_ms: if s.template.model == MODEL_OPEN_LOOP {
-                    s.template.ramp_secs.saturating_mul(1000).max(0)
-                } else {
-                    0
-                },
-            }),
-    );
-    let effective_elapsed_secs = effective_elapsed_ms_prelim
-        .filter(|&ms| ms > 0)
-        .map(|ms| (ms as f64) / 1000.0);
-
     let ring_slots = resolve_ring_slots(input);
     let per_sec_range = slot_sec_range(&ring_slots);
+
+    let verdict = verdict_from_totals(
+        input.record,
+        &windows,
+        &timeline,
+        &ring_slots,
+        &counters,
+        &percentiles,
+        None,
+    );
+    let effective_elapsed_secs = verdict
+        .actual
+        .as_ref()
+        .and_then(|a| a.elapsed_ms)
+        .filter(|&ms| ms > 0)
+        .map(|ms| (ms as f64) / 1000.0);
 
     let bd_out = breakdown::build_breakdown(
         input.paths,
@@ -121,13 +119,19 @@ pub fn build_report(input: &ReportInput<'_>) -> Result<Value> {
         None
     };
 
-    let verdict = verdict_from_totals(
-        input.record,
-        &windows,
-        &counters,
-        &percentiles,
-        cb_report.as_ref().map(|c| &c.verdict_metrics),
-    );
+    let verdict = if cb_report.is_some() {
+        verdict_from_totals(
+            input.record,
+            &windows,
+            &timeline,
+            &ring_slots,
+            &counters,
+            &percentiles,
+            cb_report.as_ref().map(|c| &c.verdict_metrics),
+        )
+    } else {
+        verdict
+    };
     let summary = build_summary(
         input.record,
         parsed_snap.as_ref(),
@@ -191,6 +195,8 @@ pub fn compute_verdict(input: &ReportInput<'_>) -> Result<Verdict> {
     // on still-running runs (which always evaluate to `pending`) or when no callback
     // assertions are configured. Full callback details remain available in `build_report`
     // and terminal `compute_verdict`.
+    let timeline = list_timeline(input.conn, &input.record.id).unwrap_or_default();
+    let ring_slots = resolve_ring_slots(input);
     let cb_metrics = if !status_is_running(&input.record.status)
         && needs_callback_checks
         && let Some(spec) = parsed_snap
@@ -198,7 +204,6 @@ pub fn compute_verdict(input: &ReportInput<'_>) -> Result<Verdict> {
             .and_then(|s| s.template.callbacks.as_ref())
             .filter(|c| !c.is_empty())
     {
-        let timeline = list_timeline(input.conn, &input.record.id)?;
         callbacks::build_run_callbacks_report(
             input.paths,
             input.conn,
@@ -215,6 +220,8 @@ pub fn compute_verdict(input: &ReportInput<'_>) -> Result<Verdict> {
     Ok(verdict_from_totals(
         input.record,
         &windows,
+        &timeline,
+        &ring_slots,
         &counters,
         &percentiles,
         cb_metrics.as_ref(),
@@ -369,32 +376,54 @@ fn effective_windows(input: &ReportInput<'_>, db_windows: &[Value]) -> Vec<Value
 fn verdict_from_totals(
     record: &RunRecord,
     windows: &[Value],
+    timeline: &[TimelineEvent],
+    ring_slots: &[RingSlot],
     counters: &Value,
     percentiles: &Value,
     cb_metrics: Option<&callbacks::CallbackVerdictMetrics>,
 ) -> Verdict {
     let snapshot = serde_json::from_str::<RunSnapshot>(&record.snapshot_json).ok();
     let spec: Option<AssertSpec> = snapshot.as_ref().and_then(|s| s.assert.clone());
-    let configured = record
-        .current_qps
-        .and_then(|v| u64::try_from(v).ok())
-        .or_else(|| {
-            snapshot
-                .as_ref()
-                .and_then(|s| s.template.effective_total_qps())
-                .and_then(|v| u64::try_from(v).ok())
-        });
-    let shape = snapshot
+    let has_dynamic_traffic = snapshot
         .as_ref()
-        .map_or_else(LoadShape::default, |s| LoadShape {
-            warmup_ms: s.template.warmup_secs.saturating_mul(1000).max(0),
-            ramp_ms: if s.template.model == MODEL_OPEN_LOOP {
-                s.template.ramp_secs.saturating_mul(1000).max(0)
-            } else {
-                0
-            },
-        });
-    let elapsed_ms = effective_elapsed_ms(record, windows, shape);
+        .and_then(|s| s.template.traffic_shape.as_ref())
+        .is_some_and(crate::db::profiles::TrafficShapeSpec::is_dynamic)
+        || timeline
+            .iter()
+            .any(|ev| matches!(ev.event.as_str(), "traffic" | "guard_paused" | "paused"));
+    let dynamic_avg_qps = if has_dynamic_traffic {
+        avg_active_target_qps(ring_slots)
+    } else {
+        None
+    };
+    let configured = dynamic_avg_qps.or_else(|| {
+        record
+            .current_qps
+            .filter(|&v| v > 0)
+            .and_then(|v| u64::try_from(v).ok())
+            .or_else(|| {
+                snapshot
+                    .as_ref()
+                    .and_then(|s| s.template.initial_total_qps())
+                    .filter(|&v| v > 0)
+                    .and_then(|v| u64::try_from(v).ok())
+            })
+    });
+    let shape = if dynamic_avg_qps.is_some() {
+        // Time-weighted `target_qps` from ring slots already reflects instantaneous ramp and shape rates.
+        LoadShape {
+            warmup_ms: snapshot
+                .as_ref()
+                .map_or(0, |s| s.template.warmup_secs.saturating_mul(1000).max(0)),
+            ramp_curve: RampCurve::empty(),
+            steady_qps: 0.0,
+        }
+    } else {
+        snapshot
+            .as_ref()
+            .map_or_else(LoadShape::default, LoadShape::from_snapshot)
+    };
+    let elapsed_ms = effective_elapsed_ms(record, windows, timeline, &shape);
     let actual = ActualMetrics::from_parts(&ActualParts {
         samples: json_u64(&counters["samples"]),
         success: json_u64(&counters["success"]),
@@ -413,61 +442,170 @@ fn verdict_from_totals(
     evaluate(spec.as_ref(), &actual, status_is_running(&record.status))
 }
 
-/// Per-window load shape used to turn wall-clock time into "full-rate" time.
-#[derive(Clone, Copy, Default)]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss
+)]
+fn avg_active_target_qps(slots: &[RingSlot]) -> Option<u64> {
+    let mut sum = 0_u128;
+    let mut count = 0_u128;
+    for slot in slots {
+        if slot.unix_sec == 0 || slot.warmup || slot.samples == 0 {
+            continue;
+        }
+        if let Some(tq) = slot.target_qps
+            && tq > 0
+        {
+            sum = sum.saturating_add(u128::from(tq));
+            count = count.saturating_add(1);
+        }
+    }
+    if count == 0 {
+        None
+    } else {
+        let avg = ((sum as f64) / (count as f64)).round().max(1.0) as u64;
+        Some(avg)
+    }
+}
+
+/// Sum milliseconds spent paused (`guard_paused` / `paused` until `resumed` / unpausing `traffic` / end).
+fn paused_duration_ms(timeline: &[TimelineEvent], end_ms: i64) -> i64 {
+    let mut paused_since: Option<i64> = None;
+    let mut total = 0_i64;
+    for ev in timeline {
+        match ev.event.as_str() {
+            "guard_paused" | "paused" => {
+                if paused_since.is_none() {
+                    paused_since = Some(ev.ts);
+                }
+            }
+            "resumed" | "resume" | "end" | "stop" => {
+                if let Some(start) = paused_since.take() {
+                    total = total.saturating_add(ev.ts.saturating_sub(start).max(0));
+                }
+            }
+            "traffic" => {
+                let is_paused = ev
+                    .payload
+                    .as_ref()
+                    .and_then(|p| p.get("paused"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if is_paused {
+                    if paused_since.is_none() {
+                        paused_since = Some(ev.ts);
+                    }
+                } else if let Some(start) = paused_since.take() {
+                    total = total.saturating_add(ev.ts.saturating_sub(start).max(0));
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(start) = paused_since {
+        total = total.saturating_add(end_ms.saturating_sub(start).max(0));
+    }
+    total
+}
+
+/// Run-level load shape used to turn wall-clock time into "full-rate" time.
+#[derive(Clone, Default)]
 struct LoadShape {
     warmup_ms: i64,
-    /// Linear ramp length; 0 for closed-loop runs (ramp does not pace them).
-    ramp_ms: i64,
+    /// Run-level open-loop startup ramp curve (empty for closed-loop runs).
+    ramp_curve: RampCurve,
+    /// Steady open-loop QPS after startup ramp finishes.
+    steady_qps: f64,
 }
 
 impl LoadShape {
-    /// Full-rate-equivalent milliseconds contained in the first `t` ms of a
-    /// window: during the ramp the target rate is `t / ramp` of full, so the
-    /// ramp contributes `t² / (2·ramp)`.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
-    fn full_rate_ms(self, t: i64) -> i64 {
-        let t = t.max(0);
-        if self.ramp_ms <= 0 {
-            return t;
+    #[allow(clippy::cast_precision_loss)]
+    fn from_snapshot(s: &RunSnapshot) -> Self {
+        let warmup_ms = s.template.warmup_secs.saturating_mul(1000).max(0);
+        if s.template.model != MODEL_OPEN_LOOP {
+            return Self {
+                warmup_ms,
+                ramp_curve: RampCurve::empty(),
+                steady_qps: 0.0,
+            };
         }
-        if t <= self.ramp_ms {
-            let tf = t as f64;
-            return (tf * tf / (2.0 * self.ramp_ms as f64)).round() as i64;
+        let steady_qps = s.template.initial_total_qps().unwrap_or(0).max(0) as f64;
+        let ramp_curve = RampCurve::from_load_config(&s.template, 0, 1);
+        Self {
+            warmup_ms,
+            ramp_curve,
+            steady_qps,
         }
-        self.ramp_ms / 2 + (t - self.ramp_ms)
     }
 
-    /// Full-rate milliseconds of a window of `duration` ms that count towards
-    /// `samples` (warmup samples are not counted, so warmup is excluded).
-    fn counted_ms(self, duration: i64) -> i64 {
+    /// Full-rate-equivalent milliseconds contained in run-active interval `[start_ms, end_ms]`.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+    fn full_rate_ms_range(&self, start_ms: i64, end_ms: i64) -> i64 {
+        let a = start_ms.max(0);
+        let b = end_ms.max(a);
+        if b <= a {
+            return 0;
+        }
+        if self.ramp_curve.is_empty() || self.steady_qps <= 0.0 {
+            return b - a;
+        }
+        let area = self.ramp_curve.integral_between(
+            (a as f64) / 1000.0,
+            (b as f64) / 1000.0,
+            self.steady_qps,
+        );
+        ((area / self.steady_qps) * 1000.0).round() as i64
+    }
+
+    /// Full-rate milliseconds of a single round starting at run-active offset `run_offset_ms`
+    /// with wall duration `duration` ms (warmup at the start of the round is excluded).
+    fn counted_ms_at(&self, run_offset_ms: i64, duration: i64) -> i64 {
         let duration = duration.max(0);
         let warmup = self.warmup_ms.min(duration);
-        self.full_rate_ms(duration) - self.full_rate_ms(warmup)
+        self.full_rate_ms_range(
+            run_offset_ms.saturating_add(warmup),
+            run_offset_ms.saturating_add(duration),
+        )
+    }
+
+    #[cfg(test)]
+    fn counted_ms(&self, duration: i64) -> i64 {
+        self.counted_ms_at(0, duration)
     }
 }
 
 /// Denominator for `achieved_qps`: sum of counted full-rate time over all
-/// windows. Loop gaps between windows, warmup and the ramp deficit are
-/// excluded so a perfect generator scores a ratio of ~1.0.
-fn effective_elapsed_ms(record: &RunRecord, windows: &[Value], shape: LoadShape) -> Option<i64> {
+/// windows. Loop gaps between windows, paused intervals, warmup, and the
+/// run-level startup ramp deficit are excluded so a perfect generator scores ~1.0.
+fn effective_elapsed_ms(
+    record: &RunRecord,
+    windows: &[Value],
+    timeline: &[TimelineEvent],
+    shape: &LoadShape,
+) -> Option<i64> {
     let now = i64::try_from(crate::db::unix_now_ms().unwrap_or(0)).unwrap_or(0);
     // An open window of a run that already ended (interrupted) closes at the
     // run's end, not at "now".
     let now = record.ended_at.unwrap_or(now);
-    if windows.is_empty() {
-        return elapsed_ms(record).map(|ms| shape.counted_ms(ms));
-    }
-    Some(windows_counted_ms(windows, shape, now))
+    let paused = paused_duration_ms(timeline, now);
+    let raw = if windows.is_empty() {
+        elapsed_ms(record).map(|ms| shape.counted_ms_at(0, ms))?
+    } else {
+        windows_counted_ms(windows, shape, now)
+    };
+    Some(raw.saturating_sub(paused).max(0))
 }
 
 /// Sum of counted full-rate time over window rows; open windows end at `now`.
 ///
 /// Consecutive incomplete (`completed == false`) window segments produced by
 /// mid-window stop/resume belong to the same logical round, so their active
-/// durations are summed before subtracting per-round `warmup` / `ramp`.
-fn windows_counted_ms(windows: &[Value], shape: LoadShape, now: i64) -> i64 {
+/// durations are summed before subtracting per-round `warmup`, while the startup
+/// ramp curve advances continuously along cumulative run-active time.
+fn windows_counted_ms(windows: &[Value], shape: &LoadShape, now: i64) -> i64 {
     let mut total = 0_i64;
+    let mut run_offset_ms = 0_i64;
     let mut round_dur = 0_i64;
     let mut in_round = false;
     for w in windows {
@@ -482,13 +620,14 @@ fn windows_counted_ms(windows: &[Value], shape: LoadShape, now: i64) -> i64 {
             .and_then(Value::as_bool)
             .unwrap_or_else(|| w["ended_at"].is_number());
         if completed {
-            total = total.saturating_add(shape.counted_ms(round_dur));
+            total = total.saturating_add(shape.counted_ms_at(run_offset_ms, round_dur));
+            run_offset_ms = run_offset_ms.saturating_add(round_dur);
             round_dur = 0;
             in_round = false;
         }
     }
     if in_round {
-        total = total.saturating_add(shape.counted_ms(round_dur));
+        total = total.saturating_add(shape.counted_ms_at(run_offset_ms, round_dur));
     }
     total
 }
@@ -1136,7 +1275,8 @@ mod tests {
     fn effective_elapsed_excludes_warmup_ramp_deficit_and_loop_gaps() {
         let shape = LoadShape {
             warmup_ms: 5_000,
-            ramp_ms: 10_000,
+            ramp_curve: RampCurve::linear(std::time::Duration::from_secs(10), 0.0, 100.0, 1, 1),
+            steady_qps: 100.0,
         };
         // 60s window, 10s ramp => 5s ramp-equivalent + 50s = 55s full-rate,
         // minus warmup (first 5s of the ramp = 5²/(2·10) = 1.25s) => 53.75s.
@@ -1145,7 +1285,8 @@ mod tests {
         assert_eq!(shape.counted_ms(3_000), 0);
         let closed = LoadShape {
             warmup_ms: 2_000,
-            ramp_ms: 0,
+            ramp_curve: RampCurve::empty(),
+            steady_qps: 0.0,
         };
         assert_eq!(closed.counted_ms(10_000), 8_000);
         // Two 10s windows separated by a long loop gap: only window time counts.
@@ -1153,10 +1294,25 @@ mod tests {
             json!({"started_at": 1_000, "ended_at": 11_000}),
             json!({"started_at": 600_000, "ended_at": 610_000}),
         ];
-        assert_eq!(windows_counted_ms(&windows, closed, 0), 16_000);
+        assert_eq!(windows_counted_ms(&windows, &closed, 0), 16_000);
         // An open window is measured up to `now`.
         let open = vec![json!({"started_at": 1_000, "ended_at": null})];
-        assert_eq!(windows_counted_ms(&open, closed, 6_000), 3_000);
+        assert_eq!(windows_counted_ms(&open, &closed, 6_000), 3_000);
+
+        // Run-level 30s ramp spanning three 10s loop windows does NOT reset ramp per window:
+        // total integral over [0, 30s] is 15s full-rate equivalent, plus 4th window 10s = 25s.
+        let run_ramp = LoadShape {
+            warmup_ms: 0,
+            ramp_curve: RampCurve::linear(std::time::Duration::from_secs(30), 0.0, 100.0, 1, 1),
+            steady_qps: 100.0,
+        };
+        let loop_wins = vec![
+            json!({"started_at": 0, "ended_at": 10_000, "completed": true}),
+            json!({"started_at": 10_000, "ended_at": 20_000, "completed": true}),
+            json!({"started_at": 20_000, "ended_at": 30_000, "completed": true}),
+            json!({"started_at": 30_000, "ended_at": 40_000, "completed": true}),
+        ];
+        assert_eq!(windows_counted_ms(&loop_wins, &run_ramp, 0), 25_000);
     }
 
     #[test]

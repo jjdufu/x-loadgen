@@ -212,6 +212,8 @@ export const api = {
     patch: {
       qps?: number | null;
       concurrency?: number | null;
+      ramp_secs?: number | null;
+      paused?: boolean | null;
       traffic_shape?: TrafficShapeSpec | null;
     },
   ) =>

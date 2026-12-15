@@ -136,8 +136,172 @@
             type="number"
             min="0"
             mono
-            @update:model-value="(v) => patch({ ramp_secs: Math.max(0, Number(v) || 0) })"
+            :disabled="rampStages.length > 0"
+            @update:model-value="updateLinearRampSecs"
           />
+        </div>
+      </div>
+
+      <!-- Optional linear start bounds & multi-stage startup ramp -->
+      <div class="space-y-3 border-t border-border/70 pt-3">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <span class="text-xs font-medium text-muted-foreground">
+            启动爬坡
+          </span>
+          <div class="inline-flex h-7 items-center rounded-md border border-border bg-muted p-0.5 text-xs">
+            <button
+              type="button"
+              class="h-full cursor-pointer rounded px-2.5 font-medium whitespace-nowrap transition-colors"
+              :class="
+                rampStages.length === 0
+                  ? 'bg-background text-foreground shadow-sm'
+                  : 'text-muted-foreground hover:bg-hover-bg hover:text-foreground'
+              "
+              @click="switchRampKind('linear')"
+            >
+              线性
+            </button>
+            <button
+              type="button"
+              class="h-full cursor-pointer rounded px-2.5 font-medium whitespace-nowrap transition-colors"
+              :class="
+                rampStages.length > 0
+                  ? 'bg-background text-foreground shadow-sm'
+                  : 'text-muted-foreground hover:bg-hover-bg hover:text-foreground'
+              "
+              @click="switchRampKind('stages')"
+            >
+              阶梯
+            </button>
+          </div>
+        </div>
+
+        <div
+          v-if="rampStages.length === 0 && config.ramp_secs > 0"
+          class="grid grid-cols-1 gap-4 md:grid-cols-2"
+        >
+          <div v-if="config.model === 'open_loop'" class="space-y-1.5">
+            <label class="block text-xs font-medium text-muted-foreground whitespace-nowrap">
+              起始 QPS
+            </label>
+            <UiInput
+              :model-value="config.ramp_from_qps ?? ''"
+              type="number"
+              min="0"
+              mono
+              placeholder="0"
+              @update:model-value="
+                (v) =>
+                  patch({
+                    ramp_from_qps: v === '' || v === null ? null : Math.max(0, Number(v) || 0),
+                  })
+              "
+            />
+          </div>
+          <div class="space-y-1.5">
+            <label class="block text-xs font-medium text-muted-foreground whitespace-nowrap">
+              起始并发
+            </label>
+            <UiInput
+              :model-value="config.ramp_from_concurrency ?? ''"
+              type="number"
+              min="1"
+              mono
+              placeholder="1"
+              @update:model-value="
+                (v) =>
+                  patch({
+                    ramp_from_concurrency:
+                      v === '' || v === null ? null : Math.max(1, Number(v) || 1),
+                  })
+              "
+            />
+          </div>
+        </div>
+
+        <div v-else-if="rampStages.length > 0" class="space-y-2">
+          <div
+            v-for="(stage, idx) in rampStages"
+            :key="idx"
+            class="grid grid-cols-2 items-end gap-2 md:grid-cols-5"
+          >
+            <div v-if="config.model === 'open_loop'" class="space-y-1">
+              <label class="block text-[11px] font-medium text-muted-foreground">目标 QPS</label>
+              <UiInput
+                :model-value="stage.qps ?? 100"
+                type="number"
+                min="1"
+                size="sm"
+                mono
+                placeholder="150"
+                @update:model-value="(v) => updateRampStage(idx, { qps: Math.max(1, Number(v) || 1) })"
+              />
+            </div>
+            <div class="space-y-1">
+              <label class="block text-[11px] font-medium text-muted-foreground">并发</label>
+              <UiInput
+                :model-value="stage.concurrency ?? ''"
+                type="number"
+                min="1"
+                size="sm"
+                mono
+                placeholder="60"
+                @update:model-value="
+                  (v) =>
+                    updateRampStage(idx, {
+                      concurrency: v === '' || v === null ? null : Math.max(1, Number(v) || 1),
+                    })
+                "
+              />
+            </div>
+            <div class="space-y-1">
+              <label class="block text-[11px] font-medium text-muted-foreground">时长 (秒)</label>
+              <UiInput
+                :model-value="stage.duration_secs"
+                type="number"
+                min="1"
+                size="sm"
+                mono
+                placeholder="5"
+                @update:model-value="
+                  (v) => updateRampStage(idx, { duration_secs: Math.max(1, Number(v) || 1) })
+                "
+              />
+            </div>
+            <div class="space-y-1">
+              <label class="block text-[11px] font-medium text-muted-foreground">过渡 (秒)</label>
+              <UiInput
+                :model-value="stage.ramp_secs ?? 0"
+                type="number"
+                min="0"
+                size="sm"
+                mono
+                placeholder="0"
+                @update:model-value="
+                  (v) => updateRampStage(idx, { ramp_secs: Math.max(0, Number(v) || 0) })
+                "
+              />
+            </div>
+            <div>
+              <UiButton
+                type="button"
+                variant="outline"
+                size="sm"
+                class="w-full"
+                @click="removeRampStage(idx)"
+              >
+                移除
+              </UiButton>
+            </div>
+          </div>
+          <div class="flex items-center justify-between pt-1">
+            <UiButton type="button" variant="outline" size="xs" @click="addRampStage">
+              添加阶段
+            </UiButton>
+            <span class="font-mono text-[11px] text-muted-foreground tabular-nums">
+              {{ rampStages.length }} 阶 · {{ rampStagesTotalSecs }}s
+            </span>
+          </div>
         </div>
       </div>
     </div>
@@ -845,9 +1009,11 @@ import type {
   AssertSpec,
   CallbackEndpointView,
   LoadConfig,
+  RampStageSpec,
   SafetyGuardSpec,
   TrafficShapeSpec,
 } from "../../api/types";
+import UiButton from "../ui/UiButton.vue";
 import UiInput from "../ui/UiInput.vue";
 import UiSelect from "../ui/UiSelect.vue";
 import UiSwitch from "../ui/UiSwitch.vue";
@@ -934,6 +1100,71 @@ const budgetKind = computed<"duration" | "requests">(() =>
     ? "requests"
     : "duration",
 );
+
+const rampStages = computed<RampStageSpec[]>(() => config.value.ramp_stages ?? []);
+const rampStagesTotalSecs = computed(() =>
+  rampStages.value.reduce((acc, s) => acc + Math.max(0, Number(s.duration_secs) || 0), 0),
+);
+
+function updateLinearRampSecs(raw: string | number): void {
+  const secs = Math.max(0, Number(raw) || 0);
+  patch({
+    ramp_secs: secs,
+    ...(secs === 0 ? { ramp_from_qps: null, ramp_from_concurrency: null } : {}),
+  });
+}
+
+function switchRampKind(kind: "linear" | "stages"): void {
+  if (kind === "linear") {
+    patch({ ramp_stages: [] });
+    return;
+  }
+  if (rampStages.value.length > 0) return;
+  const targetQps = config.value.qps ?? 100;
+  const targetConc = config.value.concurrency || 10;
+  const first: RampStageSpec = {
+    qps: config.value.model === "open_loop" ? Math.max(1, Math.round(targetQps * 0.25)) : null,
+    concurrency: Math.max(1, Math.round(targetConc * 0.25)),
+    duration_secs: 5,
+    ramp_secs: 0,
+  };
+  const second: RampStageSpec = {
+    qps: config.value.model === "open_loop" ? targetQps : null,
+    concurrency: targetConc,
+    duration_secs: 5,
+    ramp_secs: 0,
+  };
+  patch({
+    ramp_secs: 0,
+    ramp_from_qps: null,
+    ramp_from_concurrency: null,
+    ramp_stages: [first, second],
+  });
+}
+
+function addRampStage(): void {
+  const prev = rampStages.value[rampStages.value.length - 1];
+  const next: RampStageSpec = {
+    qps:
+      config.value.model === "open_loop"
+        ? (prev?.qps ?? config.value.qps ?? 100)
+        : null,
+    concurrency: prev?.concurrency ?? config.value.concurrency,
+    duration_secs: prev?.duration_secs ?? 5,
+    ramp_secs: 0,
+  };
+  patch({ ramp_stages: [...rampStages.value, next] });
+}
+
+function updateRampStage(idx: number, partial: Partial<RampStageSpec>): void {
+  const list = rampStages.value.map((s, i) => (i === idx ? { ...s, ...partial } : s));
+  patch({ ramp_stages: list });
+}
+
+function removeRampStage(idx: number): void {
+  const list = rampStages.value.filter((_, i) => i !== idx);
+  patch({ ramp_stages: list });
+}
 
 const trafficShape = computed<TrafficShapeSpec>(
   () =>

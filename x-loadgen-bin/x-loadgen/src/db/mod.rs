@@ -266,7 +266,7 @@ pub fn unix_now_ms() -> Result<u64, SystemTimeError> {
 }
 
 /// Create the schema on an empty file, accept the current version, apply
-/// supported lossless incremental upgrades (`central v5 -> v6 -> v7 -> v8`), and refuse
+/// supported lossless incremental upgrades (`central v5 -> v6 -> v7 -> v8 -> v9`), and refuse
 /// unsupported versions with instructions.
 fn ensure_schema(
     conn: &Connection,
@@ -298,6 +298,10 @@ fn ensure_schema(
         migrate_central_v7_to_v8(conn).context("migrate central database schema v7 -> v8")?;
         version = 8;
     }
+    if kind == "central" && version == 8 && expected >= 9 {
+        migrate_central_v8_to_v9(conn).context("migrate central database schema v8 -> v9")?;
+        version = 9;
+    }
     if version == expected {
         return Ok(());
     }
@@ -306,6 +310,41 @@ fn ensure_schema(
          stop x-loadgen, clear the data directory {data_dir}, start again \
          and set the admin password on first login"
     )
+}
+
+fn migrate_central_v8_to_v9(conn: &Connection) -> Result<()> {
+    let (has_ctrl_table, has_paused, has_ramp_secs): (bool, bool, bool) = {
+        let mut stmt = conn.prepare("PRAGMA table_info(run_control)")?;
+        let cols: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        (
+            !cols.is_empty(),
+            cols.iter().any(|c| c == "paused"),
+            cols.iter().any(|c| c == "ramp_secs"),
+        )
+    };
+    let tx = conn
+        .unchecked_transaction()
+        .context("begin v8 -> v9 migration transaction")?;
+    if has_ctrl_table && !has_paused {
+        tx.execute(
+            "ALTER TABLE run_control ADD COLUMN paused INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .context("add paused to run_control")?;
+    }
+    if has_ctrl_table && !has_ramp_secs {
+        tx.execute(
+            "ALTER TABLE run_control ADD COLUMN ramp_secs INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .context("add ramp_secs to run_control")?;
+    }
+    tx.pragma_update(None, "user_version", 9)
+        .context("set central user_version=9")?;
+    tx.commit().context("commit v8 -> v9 migration")?;
+    Ok(())
 }
 
 fn migrate_central_v7_to_v8(conn: &Connection) -> Result<()> {
@@ -498,7 +537,7 @@ mod tests {
         let err = open_central(&paths).expect_err("v2 central database is refused");
         let text = format!("{err:#}");
         assert!(text.contains("schema v2"), "{text}");
-        assert!(text.contains("needs v8"), "{text}");
+        assert!(text.contains("needs v9"), "{text}");
         assert!(text.contains("clear the data directory"), "{text}");
         assert!(text.contains(&dir.path.display().to_string()), "{text}");
 
@@ -593,11 +632,11 @@ mod tests {
             .expect("seed v5");
             v5.pragma_update(None, "user_version", 5).expect("v5");
         }
-        let conn = open_central(&paths).expect("migrate v5 -> v8");
+        let conn = open_central(&paths).expect("migrate v5 -> v9");
         let ver: i32 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .expect("ver");
-        assert_eq!(ver, 8);
+        assert_eq!(ver, 9);
         let hash: String = conn
             .query_row(
                 "SELECT password_hash FROM auth_state WHERE id = 1",
@@ -621,9 +660,10 @@ mod tests {
     }
 
     #[test]
-    fn v6_and_v7_central_databases_migrate_losslessly_to_v8() {
-        for start_ver in [6_i32, 7_i32] {
-            let dir = TempDir::new(&format!("migrate-v{start_ver}-v8"));
+    #[allow(clippy::too_many_lines)]
+    fn v6_v7_and_v8_central_databases_migrate_losslessly_to_v9() {
+        for start_ver in [6_i32, 7_i32, 8_i32] {
+            let dir = TempDir::new(&format!("migrate-v{start_ver}-v9"));
             let paths = dir.paths();
             paths.ensure().expect("data dir");
             {
@@ -685,6 +725,16 @@ mod tests {
                        created_at INTEGER NOT NULL,
                        updated_at INTEGER NOT NULL
                      );
+                     CREATE TABLE run_control (
+                       run_id TEXT PRIMARY KEY,
+                       stop_flag INTEGER NOT NULL DEFAULT 0,
+                       qps INTEGER,
+                       concurrency INTEGER,
+                       epoch INTEGER NOT NULL DEFAULT 0,
+                       updated_at INTEGER NOT NULL
+                     );
+                     INSERT INTO run_control (run_id, stop_flag, qps, concurrency, epoch, updated_at)
+                       VALUES ('run-keep', 0, 100, 10, 1, 1);
                      CREATE TABLE environment_tenants (
                        id TEXT PRIMARY KEY,
                        environment_id TEXT NOT NULL,
@@ -704,17 +754,24 @@ mod tests {
                      );",
                 )
                 .expect("seed old schema");
+                if start_ver == 8 {
+                    old.execute("ALTER TABLE requests ADD COLUMN payload_pool_json TEXT", [])
+                        .expect("add v8 col");
+                }
                 old.pragma_update(None, "user_version", start_ver)
                     .expect("set start_ver");
             }
-            let conn = open_central(&paths).expect("migrate to v8");
+            let conn = open_central(&paths).expect("migrate to v9");
             let ver: i32 = conn
                 .pragma_query_value(None, "user_version", |r| r.get(0))
                 .expect("ver");
-            assert_eq!(ver, 8);
+            assert_eq!(ver, 9);
             let saved = super::collections::get_request(&conn, "req-1").expect("existing request");
             assert_eq!(saved.name, "kept");
             assert!(saved.payload_pool.is_none());
+            let ctrl = super::runs::get_run_control(&conn, "run-keep").expect("control migrated");
+            assert!(!ctrl.paused);
+            assert_eq!(ctrl.ramp_secs, 0);
         }
     }
 

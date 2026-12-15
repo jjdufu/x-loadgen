@@ -2,7 +2,7 @@
 
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -23,7 +23,7 @@ use crate::engine::snapshot::RunSnapshot;
 use crate::engine::supervisor::build_plan_from_snapshot;
 use crate::engine::{
     ArrivalMode, CounterSnapshot, EngineConfig, EngineHandle, EngineModel, ExecutePlan,
-    HttpExecutor, LiveTraffic, SamplingSink,
+    HttpExecutor, LiveTraffic, RampCurve, SamplingSink,
 };
 use crate::log;
 
@@ -44,6 +44,8 @@ pub struct WorkerArgs {
     pub completed_rounds: u64,
     #[arg(long, default_value_t = 0)]
     pub partial_elapsed_ms: u64,
+    #[arg(long, default_value_t = 0)]
+    pub prior_active_elapsed_ms: u64,
     #[arg(long, default_value_t = -1, allow_hyphen_values = true)]
     pub last_completed_window: i64,
 }
@@ -99,7 +101,9 @@ struct WorkerWindow {
     start_window: i64,
     completed_rounds: u64,
     partial_elapsed_ms: u64,
+    prior_active_elapsed_ms: u64,
     partial_samples: u64,
+    initial_control_epoch: i64,
 }
 
 async fn run_async(paths: &DataPaths, args: &WorkerArgs) -> Result<()> {
@@ -125,6 +129,7 @@ fn prepare_worker(paths: &DataPaths, args: &WorkerArgs) -> Result<WorkerWindow> 
     let worker_count = args.worker_count;
     let central = open_central_readonly(paths)?;
     let record = get_run(&central, run_id)?;
+    let initial_control = get_run_control(&central, run_id).ok();
     let snapshot: RunSnapshot =
         serde_json::from_str(&record.snapshot_json).context("parse run snapshot")?;
     drop(central);
@@ -138,8 +143,13 @@ fn prepare_worker(paths: &DataPaths, args: &WorkerArgs) -> Result<WorkerWindow> 
 
     seal_single_worker_windows(paths, run_id, worker_index, crate::engine::unix_now_ms());
     let existing_records = load_worker_window_records(paths, run_id, worker_index);
-    let (start_window, completed_rounds, partial_elapsed_ms, last_completed_window) =
-        resolve_worker_resume(args, &existing_records);
+    let (
+        start_window,
+        completed_rounds,
+        partial_elapsed_ms,
+        prior_active_elapsed_ms,
+        last_completed_window,
+    ) = resolve_worker_resume(args, &existing_records);
     let partial_samples = existing_records
         .iter()
         .filter(|r| r.window_index > last_completed_window && r.window_index < start_window)
@@ -185,6 +195,11 @@ fn prepare_worker(paths: &DataPaths, args: &WorkerArgs) -> Result<WorkerWindow> 
     // `total` mode made `per_process` runs send `processes`× too much.
     let qps = apply_worker_split(total_qps, worker_index, worker_count);
     let concurrency = apply_worker_split(total_conc.max(1), worker_index, worker_count).max(1);
+    let live_traffic = Arc::new(LiveTraffic::new(qps, concurrency));
+    let initial_control_epoch = initial_control.as_ref().map_or(0, |c| c.epoch);
+    if initial_control.as_ref().is_some_and(|c| c.paused) {
+        live_traffic.apply_immediate(qps, concurrency, true);
+    }
     Ok(WorkerWindow {
         paths: paths.clone(),
         run_id: run_id.to_string(),
@@ -197,10 +212,7 @@ fn prepare_worker(paths: &DataPaths, args: &WorkerArgs) -> Result<WorkerWindow> 
         metrics,
         sink,
         writer: Arc::new(std::sync::Mutex::new(Some(writer))),
-        traffic: Arc::new(LiveTraffic {
-            qps: AtomicU64::new(qps),
-            concurrency: AtomicU64::new(concurrency),
-        }),
+        traffic: live_traffic,
         cancel: CancellationToken::new(),
         window_index: Arc::new(AtomicI64::new(start_window)),
         control_thread: None,
@@ -208,24 +220,31 @@ fn prepare_worker(paths: &DataPaths, args: &WorkerArgs) -> Result<WorkerWindow> 
         start_window,
         completed_rounds,
         partial_elapsed_ms,
+        prior_active_elapsed_ms,
         partial_samples,
+        initial_control_epoch,
     })
 }
 
 fn resolve_worker_resume(
     args: &WorkerArgs,
     records: &[WorkerWindowRecord],
-) -> (i64, u64, u64, i64) {
-    if args.start_window > 0 || args.completed_rounds > 0 || args.last_completed_window >= 0 {
+) -> (i64, u64, u64, u64, i64) {
+    if args.start_window > 0
+        || args.completed_rounds > 0
+        || args.prior_active_elapsed_ms > 0
+        || args.last_completed_window >= 0
+    {
         return (
             args.start_window,
             args.completed_rounds,
             args.partial_elapsed_ms,
+            args.prior_active_elapsed_ms,
             args.last_completed_window,
         );
     }
     let Some(max_index) = records.iter().map(|r| r.window_index).max() else {
-        return (0, 0, 0, -1);
+        return (0, 0, 0, 0, -1);
     };
     let mut completed_rounds = 0_u64;
     let mut last_completed = -1_i64;
@@ -236,18 +255,21 @@ fn resolve_worker_resume(
         }
     }
     let now = crate::engine::unix_now_ms();
-    let partial_elapsed_ms = records
-        .iter()
-        .filter(|r| r.window_index > last_completed)
-        .map(|r| {
-            let end = r.ended_at.unwrap_or(now);
-            u64::try_from(end.saturating_sub(r.started_at).max(0)).unwrap_or(0)
-        })
-        .fold(0_u64, u64::saturating_add);
+    let mut partial_elapsed_ms = 0_u64;
+    let mut prior_active_elapsed_ms = 0_u64;
+    for r in records {
+        let end = r.ended_at.unwrap_or(now);
+        let dur = u64::try_from(end.saturating_sub(r.started_at).max(0)).unwrap_or(0);
+        prior_active_elapsed_ms = prior_active_elapsed_ms.saturating_add(dur);
+        if r.window_index > last_completed {
+            partial_elapsed_ms = partial_elapsed_ms.saturating_add(dur);
+        }
+    }
     (
         max_index.saturating_add(1),
         completed_rounds,
         partial_elapsed_ms,
+        prior_active_elapsed_ms,
         last_completed,
     )
 }
@@ -259,6 +281,7 @@ fn spawn_background(ctx: &mut WorkerWindow) -> Result<()> {
     let control_run = ctx.run_id.clone();
     let worker_index = ctx.worker_index;
     let worker_count = ctx.worker_count;
+    let initial_epoch = ctx.initial_control_epoch;
     let control_thread = std::thread::Builder::new()
         .name(format!("x-loadgen-ctrl-w{worker_index:02}"))
         .spawn(move || {
@@ -267,6 +290,7 @@ fn spawn_background(ctx: &mut WorkerWindow) -> Result<()> {
                 &control_run,
                 worker_index,
                 worker_count,
+                initial_epoch,
                 &control_traffic,
                 &control_cancel,
             );
@@ -363,6 +387,7 @@ async fn finish_worker(ctx: &mut WorkerWindow) {
     info!("worker finished");
 }
 
+#[allow(clippy::too_many_lines)]
 async fn run_worker_windows(ctx: &WorkerWindow) -> Result<()> {
     let total_rounds = if ctx.mode_loop {
         ctx.snapshot.template.rounds.map(as_u64)
@@ -379,8 +404,11 @@ async fn run_worker_windows(ctx: &WorkerWindow) -> Result<()> {
         )
     });
     let interval = Duration::from_secs(as_u64(ctx.snapshot.template.loop_interval_secs));
+    let startup_curve =
+        RampCurve::from_load_config(&ctx.snapshot.template, ctx.worker_index, ctx.worker_count);
     let mut index = ctx.start_window;
     let mut session_round = 0_u64;
+    let mut run_active_elapsed_ms = ctx.prior_active_elapsed_ms;
 
     loop {
         if ctx.cancel.is_cancelled() {
@@ -411,6 +439,10 @@ async fn run_worker_windows(ctx: &WorkerWindow) -> Result<()> {
             base_requests,
             partial_samples,
             partial_elapsed,
+            &startup_curve,
+            Duration::from_millis(run_active_elapsed_ms),
+            ctx.worker_index,
+            ctx.worker_count,
         );
         let sink = ctx
             .sink
@@ -429,6 +461,9 @@ async fn run_worker_windows(ctx: &WorkerWindow) -> Result<()> {
         let completed = join_res.is_ok() && !ctx.cancel.is_cancelled();
         let after = ctx.metrics.counters();
         let ended_at = crate::engine::unix_now_ms();
+        let window_elapsed_ms =
+            u64::try_from(ended_at.saturating_sub(started_at).max(0)).unwrap_or(0);
+        run_active_elapsed_ms = run_active_elapsed_ms.saturating_add(window_elapsed_ms);
         record_window(
             ctx,
             index,
@@ -501,11 +536,11 @@ fn record_window(
 fn traffic_from_record(snapshot: &RunSnapshot, record: &runs::RunRecord) -> (u64, u64) {
     let qps = record
         .current_qps
-        .map_or_else(|| opt_u64(snapshot.template.effective_total_qps()), as_u64);
+        .map_or_else(|| opt_u64(snapshot.template.initial_total_qps()), as_u64);
     let concurrency = record
         .current_concurrency
         .map_or_else(
-            || as_u64(snapshot.template.effective_total_concurrency()),
+            || as_u64(snapshot.template.initial_total_concurrency()),
             as_u64,
         )
         .max(1);
@@ -520,11 +555,13 @@ fn split_value(total: u64, index: u32, count: u32, total_mode: bool) -> u64 {
     }
 }
 
+#[allow(clippy::cast_precision_loss)]
 fn poll_control(
     paths: &DataPaths,
     run_id: &str,
     worker_index: u32,
     worker_count: u32,
+    mut last_epoch: i64,
     traffic: &LiveTraffic,
     cancel: &CancellationToken,
 ) {
@@ -562,14 +599,36 @@ fn poll_control(
             cancel.cancel();
             return;
         }
-        if let Some(qps) = control.qps {
-            // Live patches are run-wide totals too: always split.
-            let share = apply_worker_split(as_u64(qps), worker_index, worker_count);
-            traffic.qps.store(share, Ordering::Relaxed);
-        }
-        if let Some(conc) = control.concurrency {
-            let share = apply_worker_split(as_u64(conc), worker_index, worker_count).max(1);
-            traffic.concurrency.store(share, Ordering::Relaxed);
+        if control.epoch != last_epoch {
+            last_epoch = control.epoch;
+            let prev_paused = traffic.is_paused();
+            let prev_qps = if prev_paused {
+                0.0
+            } else {
+                traffic.qps.load(Ordering::Relaxed) as f64
+            };
+            let prev_conc = if prev_paused {
+                1
+            } else {
+                traffic.concurrency.load(Ordering::Relaxed).max(1)
+            };
+            let next_qps = control.qps.map_or_else(
+                || traffic.qps.load(Ordering::Relaxed),
+                |q| apply_worker_split(as_u64(q), worker_index, worker_count),
+            );
+            let next_conc = control.concurrency.map_or_else(
+                || traffic.concurrency.load(Ordering::Relaxed).max(1),
+                |c| apply_worker_split(as_u64(c), worker_index, worker_count).max(1),
+            );
+            let ramp = Duration::from_secs(as_u64(control.ramp_secs));
+            traffic.apply_with_ramp(
+                next_qps,
+                next_conc,
+                control.paused,
+                ramp,
+                prev_qps,
+                prev_conc,
+            );
         }
     }
 }
@@ -703,6 +762,7 @@ fn restore_checkpoint(metrics: &crate::engine::Metrics, checkpoint: &runs::Worke
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn worker_window_config(
     snapshot: &RunSnapshot,
     plan: &Arc<ExecutePlan>,
@@ -710,6 +770,10 @@ fn worker_window_config(
     base_requests: Option<u64>,
     partial_samples: u64,
     partial_elapsed: Duration,
+    startup_curve: &RampCurve,
+    prior_active_elapsed: Duration,
+    worker_index: u32,
+    worker_count: u32,
 ) -> EngineConfig {
     let template = &snapshot.template;
     let model = if template.model == "closed_loop" {
@@ -737,7 +801,11 @@ fn worker_window_config(
             .filter(|secs| *secs > 0)
             .map(|secs| Duration::from_secs(as_u64(secs)).saturating_sub(partial_elapsed)),
         warmup: Duration::from_secs(as_u64(template.warmup_secs)).saturating_sub(partial_elapsed),
-        ramp: Duration::from_secs(as_u64(template.ramp_secs)).saturating_sub(partial_elapsed),
+        ramp: Duration::ZERO,
+        ramp_curve: (!startup_curve.is_empty()).then(|| startup_curve.clone()),
+        prior_active_elapsed,
+        worker_index,
+        worker_count: worker_count.max(1),
         timeout: Duration::from_secs(as_u64(template.timeout_secs).max(1)),
         arrival,
         think_time_ms,

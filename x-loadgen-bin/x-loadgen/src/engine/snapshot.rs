@@ -306,7 +306,12 @@ pub fn compile_run_snapshot(
         None => (LoadConfig::default(), None, None, None),
     };
     create.apply_to(&mut load_config)?;
-    load_config.validate(max_qps, max_concurrency)?;
+    let is_loop = match create.mode.as_deref().map(str::trim) {
+        Some("loop") => true,
+        Some("once") => false,
+        _ => load_config.loop_enabled,
+    };
+    load_config.validate_for_mode(is_loop, max_qps, max_concurrency)?;
     if let Some(cb) = load_config.callbacks.as_ref().filter(|c| !c.is_empty()) {
         for ep_id in &cb.endpoint_ids {
             crate::db::callbacks::get_endpoint_record(conn, ep_id)?;

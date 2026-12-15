@@ -188,6 +188,19 @@
                   @update:model-value="(v) => (tuneConcurrency = Math.max(1, Number(v) || 1))"
                 />
               </div>
+              <div class="space-y-1">
+                <label class="block text-[11px] font-medium text-muted-foreground">过渡 (秒)</label>
+                <UiInput
+                  :model-value="tuneRampSecs"
+                  type="number"
+                  min="0"
+                  size="sm"
+                  mono
+                  :disabled="actionBusy === 'tune'"
+                  class="w-20"
+                  @update:model-value="(v) => (tuneRampSecs = Math.max(0, Number(v) || 0))"
+                />
+              </div>
             </template>
             <template v-else>
               <div class="space-y-1">
@@ -259,6 +272,15 @@
             </template>
             <UiButton type="submit" variant="default" size="sm" :disabled="actionBusy !== null">
               {{ actionBusy === "tune" ? "下发中…" : "应用" }}
+            </UiButton>
+            <UiButton
+              type="button"
+              variant="outline"
+              size="sm"
+              :disabled="actionBusy !== null"
+              @click="togglePause"
+            >
+              {{ stats?.paused ? "恢复" : "暂停" }}
             </UiButton>
           </form>
         </UiCard>
@@ -979,6 +1001,7 @@ const expandedSamples = ref(new Set<string>());
 const tuneMode = ref<"fixed" | "random_walk" | "random_step">("fixed");
 const tuneQps = ref(20);
 const tuneConcurrency = ref(10);
+const tuneRampSecs = ref(0);
 const tuneQpsMin = ref(20);
 const tuneQpsMax = ref(100);
 const tuneConcMin = ref(4);
@@ -1643,6 +1666,7 @@ async function applyTrafficPatch(): Promise<void> {
       await api.patchTraffic(id.value, {
         qps: tuneQps.value,
         concurrency: tuneConcurrency.value,
+        ramp_secs: tuneRampSecs.value,
       });
     } else {
       const qLo = Math.min(tuneQpsMin.value, tuneQpsMax.value);
@@ -1661,6 +1685,22 @@ async function applyTrafficPatch(): Promise<void> {
       });
     }
     toast.success("流量参数已下发");
+    await refreshAll(true).catch(() => {});
+  } finally {
+    actionBusy.value = null;
+  }
+}
+
+async function togglePause(): Promise<void> {
+  if (actionBusy.value) return;
+  actionBusy.value = "tune";
+  try {
+    const nextPaused = !stats.value?.paused;
+    await api.patchTraffic(id.value, {
+      paused: nextPaused,
+      ramp_secs: nextPaused ? 0 : tuneRampSecs.value,
+    });
+    toast.info(nextPaused ? "已暂停" : "已恢复");
     await refreshAll(true).catch(() => {});
   } finally {
     actionBusy.value = null;

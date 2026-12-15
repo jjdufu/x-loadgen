@@ -256,11 +256,33 @@ export function formatTimelineEvent(
         `速率 ${fmtQps(p.old_qps)} → ${fmtQps(p.qps)}`,
         `并发 ${String(p.old_concurrency ?? "-")} → ${String(p.concurrency ?? "-")}`,
       ];
+      if (Number(p.ramp_secs ?? 0) > 0) {
+        parts.push(`过渡 ${String(p.ramp_secs)}s`);
+      }
       return {
         label: "动态调整流量",
         detail: parts.join("，"),
       };
     }
+    case "paused":
+      return { label: "已暂停发压", detail: "" };
+    case "resumed": {
+      const r = Number(p.ramp_secs ?? 0);
+      return {
+        label: "恢复发压",
+        detail: r > 0 ? `平滑过渡 ${r}s` : "",
+      };
+    }
+    case "guard_paused":
+      return {
+        label: "安全熔断暂停",
+        detail: typeof p.reason === "string" ? p.reason : "",
+      };
+    case "guard_stopped":
+      return {
+        label: "安全熔断停止",
+        detail: typeof p.reason === "string" ? p.reason : "",
+      };
     case "window": {
       const idx = p.window_index !== undefined ? `#${String(p.window_index)}` : "-";
       const missed = Number(p.missed_sends ?? 0);
@@ -443,6 +465,9 @@ export function createDefaultLoadConfig(): LoadConfig {
     duration_secs: 10,
     warmup_secs: 0,
     ramp_secs: 0,
+    ramp_from_qps: null,
+    ramp_from_concurrency: null,
+    ramp_stages: [],
     timeout_secs: 30,
     connect_timeout_secs: 5,
     token_refresh_skew_secs: 60,

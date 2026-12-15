@@ -389,9 +389,11 @@ pub async fn get_stats(
             (samples, success, failure, expected, bytes, dropped) = (s, ok, fail, exp, b, d);
             lat = merged_lat;
         }
+        let paused = state_bg.supervisor.get(&id).is_some_and(|t| t.is_paused());
         Ok(json!({
             "id": record.id,
             "status": record.status,
+            "paused": paused,
             "current_qps": qps,
             "current_concurrency": concurrency,
             "samples": samples,
@@ -625,12 +627,7 @@ pub async fn patch_traffic(
     Json(body): Json<TrafficPatch>,
 ) -> Result<Json<RunView>, ApiError> {
     require_ready_auth(&state, &headers)?;
-    let record = state.supervisor.patch_traffic(
-        &id,
-        body.qps,
-        body.concurrency,
-        body.traffic_shape.as_ref(),
-    )?;
+    let record = state.supervisor.patch_traffic(&id, &body)?;
     Ok(Json(view_from_record(&record, None, None)))
 }
 
@@ -766,9 +763,11 @@ fn merged_live_stats(
         (None, Some(task)) => Some(task.window_index()),
         (w, None) => w,
     };
+    let paused = state.supervisor.get(id).is_some_and(|t| t.is_paused());
     Some(json!({
         "id": record.id,
         "status": record.status,
+        "paused": paused,
         "current_qps": record.current_qps,
         "current_concurrency": record.current_concurrency,
         "samples": merged.samples,

@@ -104,9 +104,15 @@ pub struct RingSlot {
     pub in_flight_max: u64,
     #[serde(default, skip_serializing_if = "latency_buckets_all_zero")]
     pub latency_buckets: [u64; RING_BUCKET_COUNT],
-    /// When true, this second fell in the warmup period.
+    /// When true, this second contained only warmup traffic.
     #[serde(default)]
     pub warmup: bool,
+    /// Warmup samples observed in this second (visible to safety guard; excluded from measured metrics).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub warmup_samples: u64,
+    /// Warmup failures observed in this second (visible to safety guard; excluded from measured metrics).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub warmup_failure: u64,
     /// Configured target QPS during this second (for charting dynamic shapes).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_qps: Option<u64>,
@@ -178,6 +184,11 @@ fn bucket_index_for_us(us: u64) -> usize {
 
 fn latency_buckets_all_zero(buckets: &[u64; RING_BUCKET_COUNT]) -> bool {
     buckets.iter().all(|&count| count == 0)
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
 }
 
 /// Per-task live metrics. The histogram and ring have a fixed size.
@@ -575,17 +586,22 @@ impl Metrics {
             slot.target_concurrency = target_concurrency;
         }
         slot.in_flight_max = slot.in_flight_max.max(in_flight);
-        if !warmup {
+        if let Some(code) = sample.http_status
+            && let Ok(code_u16) = u16::try_from(code)
+        {
+            *slot.status_counts.entry(code_u16).or_insert(0) += 1;
+        }
+        if warmup {
+            slot.warmup_samples = slot.warmup_samples.saturating_add(1);
+            if matches!(class, OutcomeClass::Failure) {
+                slot.warmup_failure = slot.warmup_failure.saturating_add(1);
+            }
+        } else {
             slot.samples = slot.samples.saturating_add(1);
             match class {
                 OutcomeClass::Success => slot.success = slot.success.saturating_add(1),
                 OutcomeClass::Failure => slot.failure = slot.failure.saturating_add(1),
                 OutcomeClass::Expected => slot.expected = slot.expected.saturating_add(1),
-            }
-            if let Some(code) = sample.http_status
-                && let Ok(code_u16) = u16::try_from(code)
-            {
-                *slot.status_counts.entry(code_u16).or_insert(0) += 1;
             }
             if let Some(bytes) = sample.response_bytes
                 && let Ok(bytes) = u64::try_from(bytes.max(0))
@@ -612,7 +628,7 @@ impl Metrics {
                 slot.latency_buckets[bidx] = slot.latency_buckets[bidx].saturating_add(1);
             }
         }
-        slot.warmup |= warmup;
+        slot.warmup = slot.samples == 0 && slot.warmup_samples > 0;
     }
 }
 
@@ -711,7 +727,17 @@ fn merge_ring_slot_into(target: &mut RingSlot, incoming: &RingSlot) {
     {
         *dst = dst.saturating_add(src);
     }
-    target.warmup |= incoming.warmup;
+    target.warmup_samples = target
+        .warmup_samples
+        .saturating_add(incoming.warmup_samples);
+    target.warmup_failure = target
+        .warmup_failure
+        .saturating_add(incoming.warmup_failure);
+    if target.warmup_samples > 0 {
+        target.warmup = target.samples == 0;
+    } else {
+        target.warmup |= incoming.warmup;
+    }
     if let Some(q) = incoming.target_qps {
         target.target_qps = Some(target.target_qps.unwrap_or(0).saturating_add(q));
     }

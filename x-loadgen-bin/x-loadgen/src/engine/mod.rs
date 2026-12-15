@@ -28,7 +28,10 @@ pub use metrics::{
     CounterSnapshot, LatencyStats, Metrics, OutcomeClass, RING_CAPACITY, RingSlot, SampleSink,
     SamplingSink, merge_timeseries_slots, new_latency_histogram, unix_now_ms,
 };
-pub use scheduler::{ArrivalMode, LiveTraffic, MAX_SCHEDULE_LAG, WindowPlan, run_window};
+pub use scheduler::{
+    ArrivalMode, LiveTraffic, MAX_SCHEDULE_LAG, RampCurve, RampSegment, TrafficTransition,
+    WindowPlan, run_window,
+};
 pub use snapshot::{
     ExecutionRequest, ExecutionTarget, RunSnapshot, RunSourceMeta, compile_run_snapshot,
     compile_single_request_target,
@@ -41,7 +44,6 @@ pub use transport::{
 };
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -63,6 +65,12 @@ pub struct EngineConfig {
     pub duration: Option<Duration>,
     pub warmup: Duration,
     pub ramp: Duration,
+    /// Optional run-level piecewise-linear ramp curve (overrides `ramp` when set).
+    pub ramp_curve: Option<RampCurve>,
+    /// Cumulative active elapsed time already spent by this run before this window opened.
+    pub prior_active_elapsed: Duration,
+    pub worker_index: u32,
+    pub worker_count: u32,
     /// Used as the histogram's highest trackable value, in microseconds.
     pub timeout: Duration,
     pub arrival: ArrivalMode,
@@ -94,16 +102,20 @@ impl EngineHandle {
             .max(2);
         let metrics = Arc::new(Metrics::new(timeout_us)?);
         let cancel = CancellationToken::new();
-        let traffic = Arc::new(LiveTraffic {
-            qps: std::sync::atomic::AtomicU64::new(config.qps.unwrap_or(0)),
-            concurrency: std::sync::atomic::AtomicU64::new(config.concurrency.max(1)),
-        });
+        let traffic = Arc::new(LiveTraffic::new(
+            config.qps.unwrap_or(0),
+            config.concurrency.max(1),
+        ));
         let window = WindowPlan {
             model: config.model,
             requests: config.requests,
             duration: config.duration,
             warmup: config.warmup,
             ramp: config.ramp,
+            ramp_curve: config.ramp_curve,
+            prior_active_elapsed: config.prior_active_elapsed,
+            worker_index: config.worker_index,
+            worker_count: config.worker_count.max(1),
             arrival: config.arrival,
             think_time_ms: config.think_time_ms,
             execute: config.plan,
@@ -142,6 +154,10 @@ impl EngineHandle {
             duration: config.duration,
             warmup: config.warmup,
             ramp: config.ramp,
+            ramp_curve: config.ramp_curve,
+            prior_active_elapsed: config.prior_active_elapsed,
+            worker_index: config.worker_index,
+            worker_count: config.worker_count.max(1),
             arrival: config.arrival,
             think_time_ms: config.think_time_ms,
             execute: config.plan,
@@ -164,14 +180,12 @@ impl EngineHandle {
 
     /// Change the target QPS for subsequent deliveries. In-flight requests are not interrupted.
     pub fn set_qps(&self, qps: u64) {
-        self.traffic.qps.store(qps, Ordering::Relaxed);
+        self.traffic.set_qps(qps);
     }
 
     /// Change the concurrency cap for subsequent deliveries.
     pub fn set_concurrency(&self, concurrency: u64) {
-        self.traffic
-            .concurrency
-            .store(concurrency.max(1), Ordering::Relaxed);
+        self.traffic.set_concurrency(concurrency);
     }
 
     /// Ask the scheduler to stop issuing new requests and drain in-flight work.

@@ -321,6 +321,13 @@ export interface TrafficShapeSpec {
   think_time_max_ms?: number | null;
 }
 
+export interface RampStageSpec {
+  qps?: number | null;
+  concurrency?: number | null;
+  duration_secs: number;
+  ramp_secs?: number;
+}
+
 export interface SafetyGuardSpec {
   max_error_rate?: number | null;
   window_secs?: number;
@@ -353,6 +360,9 @@ export interface LoadConfig {
   duration_secs?: number | null;
   warmup_secs: number;
   ramp_secs: number;
+  ramp_from_qps?: number | null;
+  ramp_from_concurrency?: number | null;
+  ramp_stages?: RampStageSpec[] | null;
   timeout_secs: number;
   connect_timeout_secs: number;
   token_refresh_skew_secs: number;
@@ -414,6 +424,9 @@ export interface CreateRunRequest {
   duration_secs?: number | null;
   warmup_secs?: number | null;
   ramp_secs?: number | null;
+  ramp_from_qps?: number | null;
+  ramp_from_concurrency?: number | null;
+  ramp_stages?: RampStageSpec[] | null;
   timeout_secs?: number | null;
   connect_timeout_secs?: number | null;
   token_refresh_skew_secs?: number | null;
@@ -522,6 +535,7 @@ export interface RunReplayPayload {
 export interface RunStats {
   id: string;
   status: string;
+  paused?: boolean;
   current_qps: number | null;
   current_concurrency: number | null;
   samples: number;

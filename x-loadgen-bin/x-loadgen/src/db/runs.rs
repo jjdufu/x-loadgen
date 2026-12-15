@@ -95,8 +95,8 @@ pub fn insert_run(conn: &Connection, new_run: &NewRun<'_>) -> Result<RunRecord, 
         ],
     )?;
     conn.execute(
-        "INSERT INTO run_control (run_id, stop_flag, qps, concurrency, epoch, updated_at)
-         VALUES (?1, 0, ?2, ?3, 0, ?4)",
+        "INSERT INTO run_control (run_id, stop_flag, qps, concurrency, epoch, updated_at, paused, ramp_secs)
+         VALUES (?1, 0, ?2, ?3, 0, ?4, 0, 0)",
         params![id, new_run.current_qps, new_run.current_concurrency, now],
     )?;
     append_timeline(
@@ -194,7 +194,7 @@ pub fn set_status(
     Ok(())
 }
 
-/// Write current configured traffic.
+/// Write current configured traffic (with optional transition ramp and pause flag).
 ///
 /// # Errors
 ///
@@ -205,15 +205,53 @@ pub fn set_current_traffic(
     qps: Option<i64>,
     concurrency: i64,
 ) -> Result<(), StoreError> {
+    set_current_traffic_with_ramp(conn, id, qps, concurrency, 0, false)
+}
+
+/// Write current configured traffic plus optional transition `ramp_secs` and `paused` state.
+///
+/// # Errors
+///
+/// Returns a storage error if the row cannot be updated.
+pub fn set_current_traffic_with_ramp(
+    conn: &Connection,
+    id: &str,
+    qps: Option<i64>,
+    concurrency: i64,
+    ramp_secs: i64,
+    paused: bool,
+) -> Result<(), StoreError> {
     conn.execute(
         "UPDATE runs SET current_qps = ?1, current_concurrency = ?2 WHERE id = ?3",
         params![qps, concurrency, id],
     )?;
     let now = now_ms()?;
     conn.execute(
-        "UPDATE run_control SET qps = ?1, concurrency = ?2, epoch = epoch + 1, updated_at = ?3
+        "UPDATE run_control
+         SET qps = ?1, concurrency = ?2, paused = ?3, ramp_secs = ?4, epoch = epoch + 1, updated_at = ?5
+         WHERE run_id = ?6",
+        params![qps, concurrency, i64::from(paused), ramp_secs.max(0), now, id],
+    )?;
+    Ok(())
+}
+
+/// Toggle `paused` on `run_control` without overwriting configured `runs.current_qps` / `current_concurrency`.
+///
+/// # Errors
+///
+/// Returns a storage error if the row cannot be updated.
+pub fn set_control_paused(
+    conn: &Connection,
+    id: &str,
+    paused: bool,
+    ramp_secs: i64,
+) -> Result<(), StoreError> {
+    let now = now_ms()?;
+    conn.execute(
+        "UPDATE run_control
+         SET paused = ?1, ramp_secs = ?2, epoch = epoch + 1, updated_at = ?3
          WHERE run_id = ?4",
-        params![qps, concurrency, now, id],
+        params![i64::from(paused), ramp_secs.max(0), now, id],
     )?;
     Ok(())
 }
@@ -403,7 +441,7 @@ pub fn reopen_for_resume(conn: &Connection, id: &str) -> Result<(), StoreError> 
         params![STATUS_RUNNING, id],
     )?;
     conn.execute(
-        "UPDATE run_control SET stop_flag = 0, updated_at = ?1 WHERE run_id = ?2",
+        "UPDATE run_control SET stop_flag = 0, paused = 0, ramp_secs = 0, updated_at = ?1 WHERE run_id = ?2",
         params![now, id],
     )?;
     append_timeline(conn, id, "resume", None)?;
@@ -553,6 +591,12 @@ pub struct CreateRunRequest {
     #[serde(default)]
     pub ramp_secs: Option<i64>,
     #[serde(default)]
+    pub ramp_from_qps: Option<i64>,
+    #[serde(default)]
+    pub ramp_from_concurrency: Option<i64>,
+    #[serde(default)]
+    pub ramp_stages: Option<Vec<super::profiles::RampStageSpec>>,
+    #[serde(default)]
     pub timeout_secs: Option<i64>,
     #[serde(default)]
     pub connect_timeout_secs: Option<i64>,
@@ -666,6 +710,23 @@ impl CreateRunRequest {
         }
         if let Some(v) = self.ramp_secs {
             config.ramp_secs = v;
+            if v > 0 && self.ramp_stages.is_none() {
+                config.ramp_stages.clear();
+            }
+        }
+        if let Some(v) = self.ramp_from_qps {
+            config.ramp_from_qps = Some(v);
+        }
+        if let Some(v) = self.ramp_from_concurrency {
+            config.ramp_from_concurrency = Some(v);
+        }
+        if let Some(stages) = self.ramp_stages.as_ref() {
+            config.ramp_stages.clone_from(stages);
+            if !stages.is_empty() && self.ramp_secs.is_none() {
+                config.ramp_secs = 0;
+                config.ramp_from_qps = None;
+                config.ramp_from_concurrency = None;
+            }
         }
         if let Some(v) = self.timeout_secs {
             config.timeout_secs = v;
@@ -774,6 +835,10 @@ pub struct TrafficPatch {
     pub qps: Option<u64>,
     pub concurrency: Option<u64>,
     #[serde(default)]
+    pub ramp_secs: Option<u64>,
+    #[serde(default)]
+    pub paused: Option<bool>,
+    #[serde(default)]
     pub traffic_shape: Option<super::profiles::TrafficShapeSpec>,
 }
 
@@ -784,6 +849,8 @@ pub struct RunControl {
     pub qps: Option<i64>,
     pub concurrency: Option<i64>,
     pub epoch: i64,
+    pub paused: bool,
+    pub ramp_secs: i64,
 }
 
 /// Load the control row for a run.
@@ -793,15 +860,18 @@ pub struct RunControl {
 /// Returns not-found when the row is missing, or a storage error.
 pub fn get_run_control(conn: &Connection, run_id: &str) -> Result<RunControl, StoreError> {
     let mut stmt = conn.prepare_cached(
-        "SELECT stop_flag, qps, concurrency, epoch FROM run_control WHERE run_id = ?1",
+        "SELECT stop_flag, qps, concurrency, epoch, paused, ramp_secs FROM run_control WHERE run_id = ?1",
     )?;
     stmt.query_row(params![run_id], |row| {
         let flag: i64 = row.get(0)?;
+        let paused: i64 = row.get(4)?;
         Ok(RunControl {
             stop_flag: flag != 0,
             qps: row.get(1)?,
             concurrency: row.get(2)?,
             epoch: row.get(3)?,
+            paused: paused != 0,
+            ramp_secs: row.get(5)?,
         })
     })
     .optional()?

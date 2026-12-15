@@ -1162,3 +1162,155 @@ async fn collection_sync_requests_preserves_weights_and_runs_dynamic_simulation(
 
     let _ = shutdown.send(());
 }
+
+#[tokio::test]
+async fn loop_run_level_ramp_stages_preserve_initial_qps_and_handoff_to_random_walk() {
+    let tmp = TempDir::new("loop-ramp-stages");
+    let (mock, _mock_shutdown) = start_mock().await;
+    let (base, shutdown) = start_api(&tmp.path, Some(200)).await;
+    let client = client();
+
+    let (st, run) = post_json(
+        &client,
+        &format!("{base}/api/v1/runs"),
+        &json!({
+            "title": "loop-staged-ramp",
+            "adhoc_request": {
+                "name": "ok",
+                "protocol": "http",
+                "method": "GET",
+                "endpoint": format!("{mock}/ok")
+            },
+            "mode": "loop",
+            "model": "open_loop",
+            "qps": 40,
+            "concurrency": 8,
+            "duration_secs": 1,
+            "ramp_stages": [
+                { "qps": 12, "concurrency": 2, "duration_secs": 1 },
+                { "qps": 35, "concurrency": 6, "duration_secs": 1 }
+            ],
+            "traffic_shape": {
+                "mode": "random_walk",
+                "qps_min": 30,
+                "qps_max": 90,
+                "concurrency_min": 4,
+                "concurrency_max": 12,
+                "adjust_interval_secs": 1,
+                "arrival": "poisson"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st, reqwest::StatusCode::CREATED, "{run}");
+    // Initial QPS must NOT be jumped to traffic_shape.qps_max (90).
+    assert_eq!(run["current_qps"], 40);
+    assert_eq!(run["current_concurrency"], 8);
+    let run_id = run["id"].as_str().expect("run_id").to_string();
+
+    // Run across multiple 1s loop windows (>2s ramp duration) so ramp completes and hands off.
+    tokio::time::sleep(Duration::from_millis(3200)).await;
+
+    // Test pause/unpause with smooth ramp preserves configured QPS & traffic_shape.
+    let pause_resp = client
+        .patch(format!("{base}/api/v1/runs/{run_id}/traffic"))
+        .json(&json!({ "paused": true }))
+        .send()
+        .await
+        .expect("pause patch");
+    assert_eq!(pause_resp.status(), reqwest::StatusCode::OK);
+    let (_, paused_stats) = get_json(&client, &format!("{base}/api/v1/runs/{run_id}/stats")).await;
+    assert_eq!(paused_stats["paused"], true);
+    assert!(
+        paused_stats["current_qps"].as_u64().unwrap_or(0) > 0,
+        "pause must keep configured current_qps non-zero: {paused_stats}"
+    );
+
+    let resume_resp = client
+        .patch(format!("{base}/api/v1/runs/{run_id}/traffic"))
+        .json(&json!({ "paused": false, "ramp_secs": 1 }))
+        .send()
+        .await
+        .expect("unpause patch");
+    assert_eq!(resume_resp.status(), reqwest::StatusCode::OK);
+    let (_, resumed_stats) = get_json(&client, &format!("{base}/api/v1/runs/{run_id}/stats")).await;
+    assert_eq!(resumed_stats["paused"], false);
+
+    let _ = client
+        .post(format!("{base}/api/v1/runs/{run_id}/stop"))
+        .send()
+        .await;
+    wait_status(&client, &base, &run_id, &["stopped", "finished"]).await;
+
+    let (_, ts) = get_json(&client, &format!("{base}/api/v1/runs/{run_id}/timeseries")).await;
+    let points = ts["points"].as_array().expect("points");
+    assert!(
+        points.iter().any(|p| p["target_qps"].as_u64() == Some(12)),
+        "expected stage-1 instantaneous target_qps=12 in timeseries: {points:?}"
+    );
+
+    let (_, tl) = get_json(&client, &format!("{base}/api/v1/runs/{run_id}/timeline")).await;
+    let events = tl["events"].as_array().expect("events");
+    assert!(events.iter().any(|e| e["event"] == "paused"), "{tl}");
+    assert!(events.iter().any(|e| e["event"] == "resumed"), "{tl}");
+
+    let _ = shutdown.send(());
+}
+
+#[tokio::test]
+async fn safety_guard_pauses_closed_loop_even_during_warmup() {
+    let tmp = TempDir::new("guard-warmup-closed");
+    let (mock, _mock_shutdown) = start_mock().await;
+    let (base, shutdown) = start_api(&tmp.path, None).await;
+    let client = client();
+
+    let (st, run) = post_json(
+        &client,
+        &format!("{base}/api/v1/runs"),
+        &json!({
+            "title": "closed-loop-warmup-guard",
+            "adhoc_request": {
+                "name": "fail500",
+                "protocol": "http",
+                "method": "POST",
+                "endpoint": format!("{mock}/fail")
+            },
+            "mode": "once",
+            "model": "closed_loop",
+            "concurrency": 2,
+            "duration_secs": 20,
+            "warmup_secs": 15,
+            "guard": {
+                "max_error_rate": 0.1,
+                "window_secs": 5,
+                "min_samples": 5,
+                "action": "pause"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st, reqwest::StatusCode::CREATED, "{run}");
+    let run_id = run["id"].as_str().expect("run_id").to_string();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let mut saw_guard_pause = false;
+    while tokio::time::Instant::now() < deadline {
+        let (_, stats) = get_json(&client, &format!("{base}/api/v1/runs/{run_id}/stats")).await;
+        if stats["paused"] == true {
+            saw_guard_pause = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(
+        saw_guard_pause,
+        "safety guard should pause closed_loop run even during warmup_secs"
+    );
+
+    let _ = client
+        .post(format!("{base}/api/v1/runs/{run_id}/stop"))
+        .send()
+        .await;
+    wait_status(&client, &base, &run_id, &["stopped", "finished"]).await;
+    let _ = shutdown.send(());
+}

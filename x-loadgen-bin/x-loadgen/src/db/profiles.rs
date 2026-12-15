@@ -331,6 +331,82 @@ fn validate_selection_mode(field: &str, value: Option<&str>) -> Result<(), Store
     }
 }
 
+/// One step in a multi-stage startup ramp plan (e.g. cold-start warm-up
+/// stepping QPS and concurrency together before steady-state or dynamic shaping).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RampStageSpec {
+    /// Target QPS for this stage (required in `open_loop`, optional in `closed_loop`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qps: Option<i64>,
+    /// Optional concurrency cap for this stage (defaults to base `concurrency`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concurrency: Option<i64>,
+    /// Total duration of this stage in seconds (`1..=86400`), including any leading `ramp_secs`.
+    pub duration_secs: i64,
+    /// Optional linear transition duration (seconds) from previous stage into this stage (`0..=duration_secs`).
+    #[serde(default)]
+    pub ramp_secs: i64,
+}
+
+impl RampStageSpec {
+    /// Validate a single ramp stage against the run model.
+    ///
+    /// # Errors
+    ///
+    /// Returns a validation error when stage fields are out of range.
+    pub fn validate(&self, model: &str, index: usize) -> Result<(), StoreError> {
+        if !(1..=86_400).contains(&self.duration_secs) {
+            return Err(StoreError::invalid(format!(
+                "ramp_stages[{index}].duration_secs must be between 1 and 86400"
+            )));
+        }
+        if self.ramp_secs < 0 || self.ramp_secs > self.duration_secs {
+            return Err(StoreError::invalid(format!(
+                "ramp_stages[{index}].ramp_secs must be between 0 and duration_secs ({})",
+                self.duration_secs
+            )));
+        }
+        if model == MODEL_OPEN_LOOP {
+            let Some(qps) = self.qps else {
+                return Err(StoreError::invalid(format!(
+                    "ramp_stages[{index}].qps is required when model is 'open_loop'"
+                )));
+            };
+            if qps <= 0 {
+                return Err(StoreError::invalid(format!(
+                    "ramp_stages[{index}].qps must be > 0"
+                )));
+            }
+            if let Some(conc) = self.concurrency
+                && !(1..=65_536).contains(&conc)
+            {
+                return Err(StoreError::invalid(format!(
+                    "ramp_stages[{index}].concurrency must be between 1 and 65536"
+                )));
+            }
+        } else {
+            let Some(conc) = self.concurrency else {
+                return Err(StoreError::invalid(format!(
+                    "ramp_stages[{index}].concurrency is required when model is 'closed_loop'"
+                )));
+            };
+            if !(1..=65_536).contains(&conc) {
+                return Err(StoreError::invalid(format!(
+                    "ramp_stages[{index}].concurrency must be between 1 and 65536"
+                )));
+            }
+            if let Some(qps) = self.qps
+                && qps <= 0
+            {
+                return Err(StoreError::invalid(format!(
+                    "ramp_stages[{index}].qps must be > 0 when set"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct ProfileSimulationExt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -343,6 +419,12 @@ struct ProfileSimulationExt {
     traffic_shape: Option<TrafficShapeSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     guard: Option<SafetyGuardSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ramp_from_qps: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ramp_from_concurrency: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    ramp_stages: Vec<RampStageSpec>,
 }
 
 impl ProfileSimulationExt {
@@ -353,12 +435,18 @@ impl ProfileSimulationExt {
             detail_sample_rate: cfg.detail_sample_rate,
             traffic_shape: cfg.traffic_shape.clone().filter(|t| !t.is_empty()),
             guard: cfg.guard.clone().filter(|g| !g.is_empty()),
+            ramp_from_qps: cfg.ramp_from_qps,
+            ramp_from_concurrency: cfg.ramp_from_concurrency,
+            ramp_stages: cfg.ramp_stages.clone(),
         };
         if ext.request_selection.is_none()
             && ext.tenant_selection.is_none()
             && ext.detail_sample_rate.is_none()
             && ext.traffic_shape.is_none()
             && ext.guard.is_none()
+            && ext.ramp_from_qps.is_none()
+            && ext.ramp_from_concurrency.is_none()
+            && ext.ramp_stages.is_empty()
         {
             return None;
         }
@@ -409,6 +497,15 @@ pub struct LoadConfig {
     pub warmup_secs: i64,
     #[serde(default)]
     pub ramp_secs: i64,
+    /// Optional starting QPS for linear ramp (`0..=qps`, requires `ramp_secs > 0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ramp_from_qps: Option<i64>,
+    /// Optional starting concurrency for linear ramp (`1..=concurrency`, requires `ramp_secs > 0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ramp_from_concurrency: Option<i64>,
+    /// Optional multi-stage startup ramp plan (mutually exclusive with `ramp_secs > 0`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ramp_stages: Vec<RampStageSpec>,
     #[serde(default = "default_timeout_secs")]
     pub timeout_secs: i64,
     #[serde(default = "default_connect_timeout_secs")]
@@ -471,6 +568,9 @@ impl Default for LoadConfig {
             duration_secs: Some(10),
             warmup_secs: 0,
             ramp_secs: 0,
+            ramp_from_qps: None,
+            ramp_from_concurrency: None,
+            ramp_stages: Vec::new(),
             timeout_secs: default_timeout_secs(),
             connect_timeout_secs: default_connect_timeout_secs(),
             token_refresh_skew_secs: default_refresh_skew_secs(),
@@ -501,9 +601,23 @@ impl LoadConfig {
     /// # Errors
     ///
     /// Returns validation error on out-of-range values or invalid combinations.
-    #[allow(clippy::too_many_lines)]
     pub fn validate(
         &self,
+        max_qps: Option<u64>,
+        max_concurrency: Option<u64>,
+    ) -> Result<(), StoreError> {
+        self.validate_for_mode(self.loop_enabled, max_qps, max_concurrency)
+    }
+
+    /// Validate invariants for a specific resolved run mode (`once` vs `loop`) and capacity caps.
+    ///
+    /// # Errors
+    ///
+    /// Returns validation error on out-of-range values or invalid combinations.
+    #[allow(clippy::too_many_lines)]
+    pub fn validate_for_mode(
+        &self,
+        is_loop: bool,
         max_qps: Option<u64>,
         max_concurrency: Option<u64>,
     ) -> Result<(), StoreError> {
@@ -566,6 +680,7 @@ impl LoadConfig {
         if !(0..=86_400).contains(&self.ramp_secs) {
             return Err(StoreError::invalid("ramp_secs must be between 0 and 86400"));
         }
+        self.validate_ramp(is_loop)?;
         if !(1..=3_600).contains(&self.timeout_secs) {
             return Err(StoreError::invalid(
                 "timeout_secs must be between 1 and 3600",
@@ -661,44 +776,174 @@ impl LoadConfig {
         Ok(())
     }
 
-    /// Effective total QPS across all processes (`per_process` multiplies by `processes`).
-    /// When dynamic `traffic_shape` configures `qps_max`, the higher peak is used for caps.
-    #[must_use]
-    pub fn effective_total_qps(&self) -> Option<i64> {
-        let base = self.qps;
-        let shape_max = self
-            .traffic_shape
-            .as_ref()
-            .filter(|s| s.is_dynamic())
-            .and_then(|s| s.qps_max);
-        let qps = match (base, shape_max) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        }?;
-        if self.qps_mode.trim() == MODE_PER_PROCESS && self.processes > 1 {
-            Some(qps.saturating_mul(self.processes))
+    fn validate_ramp(&self, is_loop: bool) -> Result<(), StoreError> {
+        let model = self.model.trim();
+        if self.ramp_stages.is_empty() {
+            if let Some(from_qps) = self.ramp_from_qps {
+                if self.ramp_secs <= 0 {
+                    return Err(StoreError::invalid("ramp_from_qps requires ramp_secs > 0"));
+                }
+                if model != MODEL_OPEN_LOOP {
+                    return Err(StoreError::invalid(
+                        "ramp_from_qps is only supported when model is 'open_loop'",
+                    ));
+                }
+                if from_qps < 0 || self.qps.is_some_and(|q| from_qps > q) {
+                    return Err(StoreError::invalid(
+                        "ramp_from_qps must satisfy 0 <= ramp_from_qps <= qps",
+                    ));
+                }
+            }
+            if let Some(from_conc) = self.ramp_from_concurrency {
+                if self.ramp_secs <= 0 {
+                    return Err(StoreError::invalid(
+                        "ramp_from_concurrency requires ramp_secs > 0",
+                    ));
+                }
+                if from_conc < 1 || from_conc > self.concurrency {
+                    return Err(StoreError::invalid(
+                        "ramp_from_concurrency must satisfy 1 <= ramp_from_concurrency <= concurrency",
+                    ));
+                }
+            }
         } else {
-            Some(qps)
+            if self.ramp_secs > 0
+                || self.ramp_from_qps.is_some()
+                || self.ramp_from_concurrency.is_some()
+            {
+                return Err(StoreError::invalid(
+                    "ramp_stages cannot be combined with ramp_secs, ramp_from_qps, or ramp_from_concurrency",
+                ));
+            }
+            if self.ramp_stages.len() > 64 {
+                return Err(StoreError::invalid(
+                    "ramp_stages supports at most 64 stages",
+                ));
+            }
+            let mut total_secs = 0_i64;
+            for (idx, stage) in self.ramp_stages.iter().enumerate() {
+                stage.validate(model, idx)?;
+                total_secs = total_secs.saturating_add(stage.duration_secs);
+            }
+            if total_secs > 86_400 {
+                return Err(StoreError::invalid(
+                    "sum of ramp_stages durations must be <= 86400 seconds",
+                ));
+            }
+        }
+        let total_ramp = self.total_ramp_secs();
+        if total_ramp > 0
+            && let Some(d) = self.duration_secs
+        {
+            if !is_loop && total_ramp > d {
+                return Err(StoreError::invalid(format!(
+                    "ramp duration ({total_ramp}s) must not exceed duration_secs ({d}s) in once mode"
+                )));
+            }
+            if is_loop
+                && let Some(rounds) = self.rounds
+                && rounds > 0
+                && total_ramp > d.saturating_mul(rounds)
+            {
+                return Err(StoreError::invalid(format!(
+                    "ramp duration ({total_ramp}s) exceeds total loop budget ({}s)",
+                    d.saturating_mul(rounds)
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Process multiplier for `qps_mode = "per_process"` (`1` for `"total"` or single process).
+    #[must_use]
+    pub fn process_scale(&self) -> i64 {
+        if self.qps_mode.trim() == MODE_PER_PROCESS && self.processes > 1 {
+            self.processes
+        } else {
+            1
         }
     }
 
-    /// Effective total concurrency across all processes (uses `traffic_shape.concurrency_max` when higher).
+    /// Total startup ramp duration in seconds (sum of `ramp_stages`, or `ramp_secs`).
+    #[must_use]
+    pub fn total_ramp_secs(&self) -> i64 {
+        if self.ramp_stages.is_empty() {
+            self.ramp_secs.max(0)
+        } else {
+            self.ramp_stages
+                .iter()
+                .map(|s| s.duration_secs.max(0))
+                .fold(0_i64, i64::saturating_add)
+        }
+    }
+
+    /// Initial run-wide target QPS at steady state (excluding dynamic `traffic_shape` ceiling).
+    #[must_use]
+    pub fn initial_total_qps(&self) -> Option<i64> {
+        let scale = self.process_scale();
+        self.qps.map(|q| q.saturating_mul(scale))
+    }
+
+    /// Initial run-wide target concurrency at steady state (excluding dynamic `traffic_shape` ceiling).
+    #[must_use]
+    pub fn initial_total_concurrency(&self) -> i64 {
+        self.concurrency.saturating_mul(self.process_scale()).max(1)
+    }
+
+    /// Dynamic `traffic_shape` normalized to run-wide totals (multiplying bounds in `per_process` mode).
+    #[must_use]
+    pub fn normalized_traffic_shape(&self) -> Option<TrafficShapeSpec> {
+        let mut shape = self.traffic_shape.clone()?;
+        let scale = self.process_scale();
+        if scale > 1 {
+            shape.qps_min = shape.qps_min.map(|v| v.saturating_mul(scale));
+            shape.qps_max = shape.qps_max.map(|v| v.saturating_mul(scale));
+            shape.concurrency_min = shape.concurrency_min.map(|v| v.saturating_mul(scale));
+            shape.concurrency_max = shape.concurrency_max.map(|v| v.saturating_mul(scale));
+        }
+        Some(shape)
+    }
+
+    /// Effective peak total QPS across all processes (used for capacity cap enforcement).
+    /// Considers base `qps`, dynamic `traffic_shape.qps_max`, and any `ramp_stages` peak.
+    #[must_use]
+    pub fn effective_total_qps(&self) -> Option<i64> {
+        let mut peak = self.qps;
+        if let Some(shape_max) = self
+            .traffic_shape
+            .as_ref()
+            .filter(|s| s.is_dynamic())
+            .and_then(|s| s.qps_max)
+        {
+            peak = Some(peak.map_or(shape_max, |cur| cur.max(shape_max)));
+        }
+        for stage in &self.ramp_stages {
+            if let Some(q) = stage.qps {
+                peak = Some(peak.map_or(q, |cur| cur.max(q)));
+            }
+        }
+        let qps = peak?;
+        Some(qps.saturating_mul(self.process_scale()))
+    }
+
+    /// Effective peak total concurrency across all processes (used for capacity cap enforcement).
     #[must_use]
     pub fn effective_total_concurrency(&self) -> i64 {
-        let shape_max = self
+        let mut conc = self.concurrency;
+        if let Some(shape_max) = self
             .traffic_shape
             .as_ref()
             .filter(|s| s.is_dynamic())
             .and_then(|s| s.concurrency_max)
-            .unwrap_or(0);
-        let conc = self.concurrency.max(shape_max);
-        if self.qps_mode.trim() == MODE_PER_PROCESS && self.processes > 1 {
-            conc.saturating_mul(self.processes)
-        } else {
-            conc
+        {
+            conc = conc.max(shape_max);
         }
+        for stage in &self.ramp_stages {
+            if let Some(c) = stage.concurrency {
+                conc = conc.max(c);
+            }
+        }
+        conc.saturating_mul(self.process_scale())
     }
 }
 
@@ -1012,6 +1257,9 @@ fn profile_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LoadProfile> {
             duration_secs: row.get(6)?,
             warmup_secs: row.get(7)?,
             ramp_secs: row.get(8)?,
+            ramp_from_qps: sim.ramp_from_qps,
+            ramp_from_concurrency: sim.ramp_from_concurrency,
+            ramp_stages: sim.ramp_stages,
             timeout_secs: row.get(9)?,
             connect_timeout_secs: row.get(10)?,
             token_refresh_skew_secs: row.get(11)?,
@@ -1121,5 +1369,101 @@ mod tests {
         // Invalid selection mode / sample rate rejected.
         cfg.request_selection = Some("bogus".into());
         assert!(cfg.validate(None, None).is_err());
+    }
+
+    #[test]
+    fn validate_ramp_from_stages_once_vs_loop_and_per_process_shape() {
+        use super::{MODE_PER_PROCESS, RampStageSpec, TrafficShapeSpec};
+        // Once mode rejects ramp_secs > duration_secs, whereas infinite loop accepts it.
+        let linear = LoadConfig {
+            duration_secs: Some(10),
+            qps: Some(100),
+            concurrency: 20,
+            ramp_secs: 30,
+            ramp_from_qps: Some(20),
+            ramp_from_concurrency: Some(5),
+            ..LoadConfig::default()
+        };
+        assert!(linear.validate_for_mode(false, None, None).is_err());
+        linear
+            .validate_for_mode(true, None, None)
+            .expect("infinite loop accepts run-level ramp > window duration");
+
+        // Finite loop rejects total ramp > duration * rounds.
+        let mut finite_loop = linear.clone();
+        finite_loop.rounds = Some(2);
+        assert!(finite_loop.validate_for_mode(true, None, None).is_err());
+        finite_loop.rounds = Some(3);
+        finite_loop
+            .validate_for_mode(true, None, None)
+            .expect("3 * 10s == 30s passes");
+
+        // Multi-stage ramp validates mutual exclusion with ramp_secs and checks caps.
+        let mut staged = LoadConfig {
+            duration_secs: Some(10),
+            qps: Some(2850),
+            concurrency: 741,
+            processes: 4,
+            loop_enabled: true,
+            ramp_stages: vec![
+                RampStageSpec {
+                    qps: Some(150),
+                    concurrency: Some(60),
+                    duration_secs: 8,
+                    ramp_secs: 0,
+                },
+                RampStageSpec {
+                    qps: Some(2850),
+                    concurrency: Some(741),
+                    duration_secs: 5,
+                    ramp_secs: 2,
+                },
+            ],
+            traffic_shape: Some(TrafficShapeSpec {
+                mode: "random_walk".into(),
+                qps_min: Some(2700),
+                qps_max: Some(3200),
+                concurrency_min: Some(700),
+                concurrency_max: Some(850),
+                ..TrafficShapeSpec::default()
+            }),
+            ..LoadConfig::default()
+        };
+        staged
+            .validate_for_mode(true, Some(4000), Some(1000))
+            .expect("staged loop + random_walk valid");
+        assert_eq!(staged.total_ramp_secs(), 13);
+        assert_eq!(staged.initial_total_qps(), Some(2850));
+        assert_eq!(staged.initial_total_concurrency(), 741);
+        assert_eq!(staged.effective_total_qps(), Some(3200));
+        assert_eq!(staged.effective_total_concurrency(), 850);
+        // Combining ramp_stages with ramp_secs > 0 is rejected.
+        staged.ramp_secs = 5;
+        assert!(staged.validate_for_mode(true, None, None).is_err());
+
+        // per_process normalizes traffic_shape bounds to run-wide totals.
+        let pp = LoadConfig {
+            duration_secs: Some(10),
+            qps: Some(50),
+            concurrency: 10,
+            processes: 4,
+            qps_mode: MODE_PER_PROCESS.into(),
+            traffic_shape: Some(TrafficShapeSpec {
+                mode: "random_walk".into(),
+                qps_min: Some(30),
+                qps_max: Some(80),
+                concurrency_min: Some(5),
+                concurrency_max: Some(20),
+                ..TrafficShapeSpec::default()
+            }),
+            ..LoadConfig::default()
+        };
+        assert_eq!(pp.initial_total_qps(), Some(200));
+        assert_eq!(pp.effective_total_qps(), Some(320));
+        let norm = pp.normalized_traffic_shape().expect("normalized shape");
+        assert_eq!(norm.qps_min, Some(120));
+        assert_eq!(norm.qps_max, Some(320));
+        assert_eq!(norm.concurrency_min, Some(20));
+        assert_eq!(norm.concurrency_max, Some(80));
     }
 }

@@ -609,15 +609,20 @@
   const showDot = points.length <= 2;
 
   if (points.length) {
+    const hasTargetQps = points.some(p => p.target_qps != null);
+    const tpSeries = [
+      { name: "总请求/s", type: "line", smooth: true, showSymbol: showDot, itemStyle: { color: blueColor }, data: points.map(p => p.samples || 0) },
+      { name: "成功/s", type: "line", smooth: true, showSymbol: showDot, itemStyle: { color: okColor }, data: points.map(p => p.success || 0) },
+      { name: "失败/s", type: "line", smooth: true, showSymbol: showDot, itemStyle: { color: errColor }, data: points.map(p => p.failure || 0) }
+    ];
+    if (hasTargetQps) {
+      tpSeries.push({ name: "目标 QPS", type: "line", smooth: false, showSymbol: false, lineStyle: { type: "dashed", width: 1.5 }, itemStyle: { color: warnColor }, data: points.map(p => p.target_qps ?? null) });
+    }
     const c1 = makeChart("chart-throughput");
     if (c1) c1.setOption(Object.assign(baseOpt(), {
       xAxis: { type: "category", data: timeLabels, axisLabel: { color: labelColor, fontSize: 10 }, axisLine: { lineStyle: { color: axisColor } } },
       yAxis: { type: "value", axisLabel: { color: labelColor, fontSize: 10 }, splitLine: { lineStyle: { color: axisColor, type: "dashed" } } },
-      series: [
-        { name: "总请求/s", type: "line", smooth: true, showSymbol: showDot, itemStyle: { color: blueColor }, data: points.map(p => p.samples || 0) },
-        { name: "成功/s", type: "line", smooth: true, showSymbol: showDot, itemStyle: { color: okColor }, data: points.map(p => p.success || 0) },
-        { name: "失败/s", type: "line", smooth: true, showSymbol: showDot, itemStyle: { color: errColor }, data: points.map(p => p.failure || 0) }
-      ]
+      series: tpSeries
     }));
 
     const hasLat = points.some(p => p.p50_us != null || p.avg_latency_us != null);

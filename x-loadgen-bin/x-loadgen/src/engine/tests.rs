@@ -148,6 +148,10 @@ fn config(requests: u64, concurrency: u64, delay_unused: Duration) -> EngineConf
         duration: None,
         warmup: Duration::ZERO,
         ramp: Duration::ZERO,
+        ramp_curve: None,
+        prior_active_elapsed: Duration::ZERO,
+        worker_index: 0,
+        worker_count: 1,
         timeout: Duration::from_secs(10),
         arrival: super::ArrivalMode::Uniform,
         think_time_ms: None,
@@ -1134,4 +1138,80 @@ async fn probe_executes_with_payload_pool_bodies() {
         .expect("probe bodies 1");
     assert_eq!(rb1.body_json.expect("json")["sample"], 2);
     srv.abort();
+}
+
+#[tokio::test]
+async fn live_traffic_notify_wakes_slow_pacer_immediately() {
+    let executor = Arc::new(MockExecutor::new(Duration::from_millis(1)));
+    let mut cfg = config(20, 16, Duration::ZERO);
+    cfg.model = EngineModel::OpenLoop;
+    cfg.qps = Some(1);
+    cfg.requests = Some(20);
+    let started = Instant::now();
+    let handle = EngineHandle::start(cfg, executor, Arc::new(NullSink)).expect("start");
+    // Let the first request fire and the pacer go to sleep waiting ~1s for request #2.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    handle.set_qps(500);
+    let snap = handle.join().await.expect("join");
+    let elapsed = started.elapsed();
+    assert_eq!(snap.samples, 20);
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "expected Notify wake to finish rapidly, took {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn closed_loop_pause_stops_dispatch_and_unpause_resumes() {
+    let executor = Arc::new(MockExecutor::new(Duration::from_millis(5)));
+    let metrics = Arc::new(Metrics::new(10_000_000).expect("metrics"));
+    let traffic = Arc::new(super::LiveTraffic::new(0, 4));
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let mut cfg = config(10_000, 4, Duration::ZERO);
+    cfg.requests = None;
+    cfg.duration = Some(Duration::from_secs(5));
+    let handle = EngineHandle::start_with(
+        cfg,
+        executor.clone(),
+        Arc::new(NullSink),
+        Arc::clone(&traffic),
+        Arc::clone(&metrics),
+        cancel.clone(),
+    );
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(executor.started() > 0);
+    traffic.apply_immediate(0, 4, true);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let paused_count = executor.started();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        executor.started(),
+        paused_count,
+        "closed_loop must stop dispatching while paused"
+    );
+    traffic.apply_immediate(0, 4, false);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        executor.started() > paused_count,
+        "closed_loop must resume dispatching after unpause"
+    );
+    cancel.cancel();
+    let _ = handle.join().await.expect("join");
+}
+
+#[tokio::test]
+async fn closed_loop_ramp_gradually_raises_concurrency() {
+    let executor = Arc::new(MockExecutor::new(Duration::from_millis(40)));
+    let mut cfg = config(10_000, 12, Duration::ZERO);
+    cfg.requests = None;
+    cfg.duration = Some(Duration::from_millis(300));
+    cfg.ramp = Duration::from_millis(1200);
+    let handle = EngineHandle::start(cfg, executor.clone(), Arc::new(NullSink)).expect("start");
+    let _ = handle.join().await.expect("join");
+    // Over 300ms of a 1200ms ramp from 1 -> 12, concurrency stays around 1..=4, well below 12.
+    assert!(
+        executor.peak() <= 6,
+        "closed_loop ramp should cap early concurrency, saw peak {}",
+        executor.peak()
+    );
 }

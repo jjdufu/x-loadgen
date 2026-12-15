@@ -4071,7 +4071,23 @@
             "type": "integer"
           },
           "ramp_secs": {
-            "type": "integer"
+            "type": "integer",
+            "description": "Run 级线性爬坡时长（秒），跨循环窗口连续推进不归零；开环爬升 QPS（及可选并发），闭环爬升并发"
+          },
+          "ramp_from_qps": {
+            "type": "integer",
+            "description": "线性爬坡起始 QPS（0..=qps，仅开环且 ramp_secs > 0 时有效）"
+          },
+          "ramp_from_concurrency": {
+            "type": "integer",
+            "description": "线性爬坡起始并发（1..=concurrency，ramp_secs > 0 时有效）"
+          },
+          "ramp_stages": {
+            "type": "array",
+            "description": "多阶段启动爬坡计划（与 ramp_secs > 0 互斥），按顺序执行各阶段后进入稳态或动态流量波动",
+            "items": {
+              "$ref": "#/components/schemas/RampStageSpec"
+            }
           },
           "timeout_secs": {
             "type": "integer"
@@ -4138,6 +4154,34 @@
           }
         }
       },
+      "RampStageSpec": {
+        "type": "object",
+        "required": [
+          "duration_secs"
+        ],
+        "properties": {
+          "qps": {
+            "type": "integer",
+            "description": "本阶段目标 QPS（open_loop 必填）"
+          },
+          "concurrency": {
+            "type": "integer",
+            "description": "本阶段并发上限（closed_loop 必填；open_loop 缺省沿用基础并发）"
+          },
+          "duration_secs": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 86400,
+            "description": "本阶段总时长（秒），含前置过渡 ramp_secs"
+          },
+          "ramp_secs": {
+            "type": "integer",
+            "default": 0,
+            "minimum": 0,
+            "description": "从上一阶段平滑线性过渡到本阶段目标的时长（秒，0 表示阶梯保压）"
+          }
+        }
+      },
       "TrafficPatch": {
         "type": "object",
         "properties": {
@@ -4146,6 +4190,20 @@
           },
           "concurrency": {
             "type": "integer"
+          },
+          "ramp_secs": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 86400,
+            "description": "可选平滑过渡时长（秒，0 表示立即生效）"
+          },
+          "paused": {
+            "type": "boolean",
+            "description": "暂停或恢复发压（同时适用于 open_loop 与 closed_loop，不覆盖已配置 QPS 与 traffic_shape）"
+          },
+          "traffic_shape": {
+            "type": "object",
+            "description": "可选动态流量波动配置（fixed / random_walk / random_step）"
           }
         }
       },
@@ -4631,6 +4689,18 @@
           "ramp_secs": {
             "type": "integer",
             "default": 0
+          },
+          "ramp_from_qps": {
+            "type": "integer"
+          },
+          "ramp_from_concurrency": {
+            "type": "integer"
+          },
+          "ramp_stages": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RampStageSpec"
+            }
           },
           "timeout_secs": {
             "type": "integer",

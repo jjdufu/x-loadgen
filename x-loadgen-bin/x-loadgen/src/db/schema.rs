@@ -1,7 +1,7 @@
-//! SQL schema for the central database (v8) and per-worker sample databases (v3).
+//! SQL schema for the central database (v9) and per-worker sample databases (v3).
 
 /// Current `PRAGMA user_version` for the central catalog & run database.
-pub const USER_VERSION: i32 = 8;
+pub const USER_VERSION: i32 = 9;
 
 /// Current `PRAGMA user_version` for per-worker sample databases (`wNN.sqlite`).
 pub const WORKER_USER_VERSION: i32 = 3;
@@ -147,7 +147,9 @@ CREATE TABLE IF NOT EXISTS run_control (
   qps         INTEGER,
   concurrency INTEGER,
   epoch       INTEGER NOT NULL DEFAULT 0,
-  updated_at  INTEGER NOT NULL
+  updated_at  INTEGER NOT NULL,
+  paused      INTEGER NOT NULL DEFAULT 0,
+  ramp_secs   INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS run_timeline (

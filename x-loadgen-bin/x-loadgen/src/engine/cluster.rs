@@ -263,6 +263,9 @@ pub struct ClusterResumePlan {
     pub completed_rounds: u64,
     /// Active wall-clock milliseconds already spent in the current incomplete round.
     pub partial_elapsed_ms: u64,
+    /// Total active wall-clock milliseconds spent across all prior windows of this run
+    /// (used to advance run-level startup ramps without restarting from zero on resume).
+    pub prior_active_elapsed_ms: u64,
     /// Highest `window_index` with `completed == true`, or `-1` when none completed yet.
     pub last_completed_window: i64,
 }
@@ -273,6 +276,7 @@ impl Default for ClusterResumePlan {
             start_window: 0,
             completed_rounds: 0,
             partial_elapsed_ms: 0,
+            prior_active_elapsed_ms: 0,
             last_completed_window: -1,
         }
     }
@@ -303,14 +307,16 @@ impl ClusterResumePlan {
             }
         }
         let mut partial_elapsed_ms = 0_u64;
+        let mut prior_active_elapsed_ms = 0_u64;
         for w in windows {
             let Some(idx) = w["window_index"].as_i64() else {
                 continue;
             };
+            let start = w["started_at"].as_i64().unwrap_or(now_ms);
+            let end = w["ended_at"].as_i64().unwrap_or(now_ms);
+            let dur = u64::try_from(end.saturating_sub(start).max(0)).unwrap_or(0);
+            prior_active_elapsed_ms = prior_active_elapsed_ms.saturating_add(dur);
             if idx > last_completed_window {
-                let start = w["started_at"].as_i64().unwrap_or(now_ms);
-                let end = w["ended_at"].as_i64().unwrap_or(now_ms);
-                let dur = u64::try_from(end.saturating_sub(start).max(0)).unwrap_or(0);
                 partial_elapsed_ms = partial_elapsed_ms.saturating_add(dur);
             }
         }
@@ -318,6 +324,7 @@ impl ClusterResumePlan {
             start_window: max_index.saturating_add(1),
             completed_rounds,
             partial_elapsed_ms,
+            prior_active_elapsed_ms,
             last_completed_window,
         }
     }
@@ -669,6 +676,8 @@ pub fn spawn_workers(
             .arg(resume.completed_rounds.to_string())
             .arg("--partial-elapsed-ms")
             .arg(resume.partial_elapsed_ms.to_string())
+            .arg("--prior-active-elapsed-ms")
+            .arg(resume.prior_active_elapsed_ms.to_string())
             .arg("--last-completed-window")
             .arg(resume.last_completed_window.to_string())
             .stdin(Stdio::null())
@@ -968,6 +977,7 @@ mod tests {
                 start_window: 1,
                 completed_rounds: 1,
                 partial_elapsed_ms: 0,
+                prior_active_elapsed_ms: 2_000,
                 last_completed_window: 0,
             }
         );
@@ -998,6 +1008,7 @@ mod tests {
                 start_window: 3,
                 completed_rounds: 1,
                 partial_elapsed_ms: 1_500,
+                prior_active_elapsed_ms: 3_500,
                 last_completed_window: 0,
             }
         );
