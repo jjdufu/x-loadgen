@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.8.9](https://github.com/jjdufu/x-loadgen/compare/v0.8.8...v0.8.9) (2026-12-15)
+
+### Features
+
+* **engine,db,api,web:** 重构 Run 级 QPS/并发爬坡调度、支持多阶梯爬坡与动态流量衔接 ([c3a2d1f](https://github.com/jjdufu/x-loadgen/commit/c3a2d1f430962149e19cfad81a9bdc31d10963bb))
+
 ## [0.8.8](https://github.com/jjdufu/x-loadgen/compare/v0.8.7...v0.8.8) (2026-12-12)
 
 ### Features
